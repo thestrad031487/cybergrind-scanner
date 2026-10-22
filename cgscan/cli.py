@@ -2,11 +2,18 @@ from __future__ import annotations
 import argparse, sys
 from pathlib import Path
 from cgscan.core import ScanResult, Verdict
+from cgscan.config import load_env
 from cgscan.checks.yara_check import YaraCheck
+from cgscan.checks.hash_check import HashCheck
 
 
 def scan_path(target: Path, checks) -> list[ScanResult]:
-    files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
+    if target.is_file():
+        files = [target]
+    elif target.is_dir():
+        files = [p for p in target.rglob("*") if p.is_file()]
+    else:
+        files = []
     results = []
     for f in files:
         r = ScanResult(path=f)
@@ -26,7 +33,8 @@ def main(argv=None):
     ap.add_argument("--rules", type=Path, default=Path(__file__).parent.parent / "rules")
     args = ap.parse_args(argv)
 
-    checks = [YaraCheck(args.rules)]
+    load_env()
+    checks = [YaraCheck(args.rules), HashCheck()]
     results = scan_path(args.target, checks)
 
     flagged = [r for r in results if r.verdict > Verdict.CLEAN]
