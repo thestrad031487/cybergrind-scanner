@@ -12,3 +12,10 @@ scanner's architecture, rebuilt from scratch with open-source components
 
 ## Checks
 - `yara`: matches YARA rules in `rules/`; rule `meta: weight = malware|suspicious|pup`
+
+## Allowlist (NSRL known-good)
+`AllowlistCheck` loads a Bloom filter of known-good SHA-256 hashes (`data/nsrl.bloom`,
+gitignored). A hit emits a CLEAN property that downgrades Suspicious/PUP findings but
+never hides a confirmed Malware hash. Build it with `scripts/build_nsrl_bloom.py` from
+NIST's modern-minimal RDS (very large; run on a host with disk + bandwidth, not the
+analysis sandbox). Absent the file, the check is skipped cleanly.

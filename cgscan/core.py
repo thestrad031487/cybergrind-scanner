@@ -38,4 +38,10 @@ class ScanResult:
     def verdict(self) -> Verdict:
         if not self.properties:
             return Verdict.CLEAN
-        return max(p.weight for p in self.properties)
+        weights = [p.weight for p in self.properties]
+        highest = max(weights)
+        known_good = any(p.name.startswith("allowlist:") for p in self.properties)
+        # A known-good (NSRL) hit downgrades weak findings but never hides MALWARE.
+        if known_good and highest < Verdict.MALWARE:
+            return Verdict.CLEAN
+        return highest

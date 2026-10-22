@@ -22,3 +22,20 @@ def test_clean_file_is_clean(tmp_path):
     rules = Path(__file__).parent.parent / "rules"
     results = scan_path(f, [YaraCheck(rules)])
     assert results[0].verdict == Verdict.CLEAN
+
+
+def test_allowlist_suppresses_weak_but_not_malware():
+    from cgscan.core import ScanResult, Property, Verdict
+    from pathlib import Path as _P
+
+    # allowlisted + suspicious  -> CLEAN (downgraded)
+    r = ScanResult(path=_P("x"))
+    r.add(Property("allowlist:nsrl", Verdict.CLEAN, "known-good"))
+    r.add(Property("fuzzy:tlsh_match", Verdict.SUSPICIOUS, "near a bad file"))
+    assert r.verdict == Verdict.CLEAN
+
+    # allowlisted + malware -> MALWARE (never hidden)
+    r2 = ScanResult(path=_P("y"))
+    r2.add(Property("allowlist:nsrl", Verdict.CLEAN, "known-good"))
+    r2.add(Property("mb:known_sample", Verdict.MALWARE, "known bad"))
+    assert r2.verdict == Verdict.MALWARE

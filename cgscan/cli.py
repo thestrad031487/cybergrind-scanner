@@ -6,6 +6,7 @@ from cgscan.config import load_env
 from cgscan.checks.yara_check import YaraCheck
 from cgscan.checks.hash_check import HashCheck
 from cgscan.checks.fuzzy_check import FuzzyCheck
+from cgscan.checks.allowlist_check import AllowlistCheck
 
 
 def scan_path(target: Path, checks) -> list[ScanResult]:
@@ -35,7 +36,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     load_env()
-    checks = [YaraCheck(args.rules), HashCheck(), FuzzyCheck()]
+    checks = [AllowlistCheck(), YaraCheck(args.rules), HashCheck(), FuzzyCheck()]
     results = scan_path(args.target, checks)
 
     flagged = [r for r in results if r.verdict > Verdict.CLEAN]
