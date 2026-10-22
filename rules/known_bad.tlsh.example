@@ -1,0 +1,4 @@
+# One known-bad TLSH digest per line: <TLSH_DIGEST>  <label>
+# Generate from samples you hold; copy this file to known_bad.tlsh (gitignored).
+# Example (not a real digest):
+# T1A1B2C3...  some_family
