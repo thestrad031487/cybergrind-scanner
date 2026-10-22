@@ -19,3 +19,13 @@ gitignored). A hit emits a CLEAN property that downgrades Suspicious/PUP finding
 never hides a confirmed Malware hash. Build it with `scripts/build_nsrl_bloom.py` from
 NIST's modern-minimal RDS (very large; run on a host with disk + bandwidth, not the
 analysis sandbox). Absent the file, the check is skipped cleanly.
+
+### Building a known-good bloom
+Full NSRL is large (see `docs/nsrl_build.md`). For a quick local allowlist, build
+from your own trusted binaries:
+
+    find /usr/bin /usr/sbin /bin -type f | xargs sha256sum > sys.txt
+    python scripts/build_bloom_from_hashes.py sys.txt data/known_good.bloom
+    export CGSCAN_NSRL_BLOOM="$PWD/data/known_good.bloom"
+
+Point the scanner at any bloom via `CGSCAN_NSRL_BLOOM`, or drop it at `data/nsrl.bloom`.
