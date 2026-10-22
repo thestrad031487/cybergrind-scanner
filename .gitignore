@@ -10,3 +10,6 @@ samples/
 rules/known_bad.tlsh
 
 data/nsrl.bloom
+
+data/known_good.bloom
+data/*.bloom
