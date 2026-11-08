@@ -1,0 +1,85 @@
+#!/usr/bin/python3
+"""cgscan-ar: Wazuh active response for cybergrind-scanner.
+
+wazuh-execd passes one JSON message on stdin. For FIM alerts we take
+syscheck.path, scan that one file as the unprivileged cgscan user, and
+append a one-line JSON record to LOG for the agent's logcollector.
+
+Install on the agent:
+  sudo install -o root -g wazuh -m 750 wazuh/cgscan-ar /var/ossec/active-response/bin/cgscan-ar
+"""
+import fcntl, json, os, subprocess, sys
+from datetime import datetime, timezone
+
+LOG = "/var/log/cgscan/cgscan.json"
+LOCK = "/run/cgscan-ar.lock"
+MAX_BYTES = 200 * 1024 * 1024
+TIMEOUT = 120
+SCAN = ["/usr/sbin/runuser", "-u", "cgscan", "--",
+        "/opt/cgscan/.venv/bin/python", "-m", "cgscan.cli"]
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def log(rec):
+    rec = {"logged": now(), **rec}
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"cgscan": rec}, separators=(",", ":")) + "\n")
+
+
+def scan(path, source):
+    try:
+        proc = subprocess.run(SCAN + [path, "--json"], cwd="/opt/cgscan", env=ENV,
+                              capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        log({"source": source, "target": path, "verdict": "Error", "exit_code": 2,
+             "hits": "", "errors": f"scan timed out after {TIMEOUT}s"})
+        return
+    try:
+        rep = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        log({"source": source, "target": path, "verdict": "Error", "exit_code": 2,
+             "hits": "", "errors": (proc.stderr.strip() or "no JSON from scanner")[-300:]})
+        return
+    hits, errors = [], []
+    for r in rep.get("results", []):
+        hits += [f"{p['name']} ({p['weight']})" for p in r.get("properties", [])]
+        errors += r.get("errors", [])
+    if rep.get("error"):
+        errors.append(rep["error"])
+    log({"source": source, "target": path,
+         "verdict": rep.get("verdict") or "Error",
+         "exit_code": rep.get("exit_code", proc.returncode),
+         "hits": "; ".join(hits), "errors": "; ".join(errors)})
+
+
+def main():
+    try:
+        msg = json.loads(sys.stdin.readline())
+    except ValueError:
+        log({"source": "realtime", "verdict": "Error", "exit_code": 2,
+             "hits": "", "errors": "unreadable active-response input"})
+        return
+    if msg.get("command") != "add":
+        return
+    path = (msg.get("parameters", {}).get("alert", {})
+               .get("syscheck", {}).get("path"))
+    if not path:
+        return
+    with open(LOCK, "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        # Re-check after waiting for the lock: /tmp files often vanish quickly.
+        if not os.path.isfile(path) or os.path.islink(path):
+            return
+        if os.path.getsize(path) > MAX_BYTES:
+            log({"source": "realtime", "target": path, "verdict": "Skipped",
+                 "exit_code": 2, "hits": "", "errors": "file larger than 200 MB, not scanned"})
+            return
+        scan(path, "realtime")
+
+
+if __name__ == "__main__":
+    main()
