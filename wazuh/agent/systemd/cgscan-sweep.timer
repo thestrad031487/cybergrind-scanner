@@ -2,7 +2,7 @@
 Description=Nightly cybergrind-scanner sweep of CI runner work dirs
 
 [Timer]
-OnCalendar=*-*-* 03:17
+OnCalendar=*-*-* 03:17:00 America/Chicago
 RandomizedDelaySec=15m
 Persistent=true
 
