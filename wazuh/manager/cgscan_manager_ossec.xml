@@ -1,0 +1,16 @@
+
+<!-- cybergrind-scanner: run cgscan-ar on the agent that reported the FIM change (rule 100600) -->
+<ossec_config>
+  <command>
+    <name>cgscan-ar</name>
+    <executable>cgscan-ar</executable>
+    <timeout_allowed>no</timeout_allowed>
+  </command>
+
+  <active-response>
+    <disabled>no</disabled>
+    <command>cgscan-ar</command>
+    <location>local</location>
+    <rules_id>100600</rules_id>
+  </active-response>
+</ossec_config>

@@ -1,0 +1,57 @@
+<!--
+  cybergrind-scanner rules for the Wazuh manager.
+  Install as /var/ossec/etc/rules/cgscan_rules.xml (owner wazuh:wazuh, mode 660).
+
+  100600       FIM add/modify in a watched folder. The cgscan-ar active response fires on this.
+  100610-615   Results the agent ships from /var/log/cgscan/cgscan.json, keyed on exit_code.
+-->
+<group name="cgscan,">
+
+  <rule id="100600" level="3">
+    <if_sid>550,554</if_sid>
+    <field name="file" type="pcre2">^(/tmp|/var/tmp|/dev/shm|/home/thestrad/Downloads)/</field>
+    <description>cgscan: file changed in watched folder, scan requested: $(file)</description>
+    <group>syscheck,cgscan_trigger,</group>
+  </rule>
+
+  <rule id="100610" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="cgscan.exit_code">\.+</field>
+    <description>cgscan: scan result</description>
+  </rule>
+
+  <rule id="100611" level="2">
+    <if_sid>100610</if_sid>
+    <field name="cgscan.exit_code">^0$</field>
+    <description>cgscan: clean: $(cgscan.target)</description>
+  </rule>
+
+  <rule id="100612" level="7">
+    <if_sid>100610</if_sid>
+    <field name="cgscan.exit_code">^10$</field>
+    <description>cgscan: PUP detected: $(cgscan.target) [$(cgscan.hits)]</description>
+    <group>cgscan_detection,</group>
+  </rule>
+
+  <rule id="100613" level="10">
+    <if_sid>100610</if_sid>
+    <field name="cgscan.exit_code">^20$</field>
+    <description>cgscan: SUSPICIOUS file: $(cgscan.target) [$(cgscan.hits)]</description>
+    <group>cgscan_detection,</group>
+  </rule>
+
+  <rule id="100614" level="12">
+    <if_sid>100610</if_sid>
+    <field name="cgscan.exit_code">^30$</field>
+    <description>cgscan: MALWARE detected: $(cgscan.target) [$(cgscan.hits)]</description>
+    <group>cgscan_detection,</group>
+  </rule>
+
+  <rule id="100615" level="5">
+    <if_sid>100610</if_sid>
+    <field name="cgscan.exit_code">^2$</field>
+    <description>cgscan: scan failed or unverified: $(cgscan.target) ($(cgscan.errors))</description>
+    <group>cgscan_error,</group>
+  </rule>
+
+</group>

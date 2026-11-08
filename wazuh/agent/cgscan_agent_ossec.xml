@@ -1,0 +1,13 @@
+
+<!-- cybergrind-scanner: realtime FIM on quiet, high-signal dirs + scanner results log -->
+<ossec_config>
+  <syscheck>
+    <directories realtime="yes" check_all="yes">/tmp,/var/tmp,/dev/shm</directories>
+    <directories realtime="yes" check_all="yes">/home/thestrad/Downloads</directories>
+    <ignore type="sregex">^/tmp/runc-process</ignore>
+  </syscheck>
+  <localfile>
+    <log_format>json</log_format>
+    <location>/var/log/cgscan/cgscan.json</location>
+  </localfile>
+</ossec_config>

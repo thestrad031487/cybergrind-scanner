@@ -1,0 +1,67 @@
+# Wazuh integration
+
+Realtime scanning on a Wazuh agent. When FIM sees a file added or changed in a
+watched folder, the manager fires an active response on that agent, the agent
+scans the one file as an unprivileged `cgscan` user, and the result comes back
+to the manager as an alert.
+
+```
+file lands in /tmp
+  -> agent FIM (realtime)
+  -> manager rule 100600
+  -> active response cgscan-ar on the same agent
+  -> cgscan runs as user cgscan, writes one JSON line to /var/log/cgscan/cgscan.json
+  -> agent logcollector ships the line
+  -> manager rules 100610-100615 alert on exit_code
+```
+
+First deployed on thestrad-ubuntu-server (agent 005) with the manager in
+wazuh-docker on TheStrad-HPZ230, Wazuh 4.14.3 on both.
+
+## Files
+
+| File | Where it goes |
+|---|---|
+| `cgscan-ar` | agent: `/var/ossec/active-response/bin/cgscan-ar`, `root:wazuh`, mode 750 |
+| `agent/cgscan_agent_ossec.xml` | agent: appended to `/var/ossec/etc/ossec.conf` |
+| `manager/cgscan_manager_ossec.xml` | manager: appended to `ossec.conf` |
+| `manager/cgscan_rules.xml` | manager: `/var/ossec/etc/rules/cgscan_rules.xml`, `wazuh:wazuh`, mode 660 |
+
+## Agent setup
+
+1. Clone the repo to `/opt/cgscan`, build `.venv`, install `requirements.txt`.
+2. Create the service user: `useradd --system --no-create-home --shell /usr/sbin/nologin cgscan`.
+3. Write `/opt/cgscan/.env` with `read -s` so the key never echoes. Owner `root:cgscan`, mode 640.
+4. Create `/var/log/cgscan` (mode 750) and a logrotate entry for `cgscan.json`.
+5. Install `cgscan-ar` as above, then test it by piping a fake AR message into it:
+   `echo '{"version":1,"command":"add","parameters":{"alert":{"syscheck":{"path":"/usr/bin/ls"}}}}' | sudo /var/ossec/active-response/bin/cgscan-ar`
+6. Append the agent snippet, restart `wazuh-agent`, and check `ossec.log` for
+   "Monitoring path" lines and "Analyzing file: '/var/log/cgscan/cgscan.json'".
+
+## Manager setup (wazuh-docker)
+
+- `docker cp` the rules file into the manager container and fix owner/mode.
+- Append the manager snippet to `config/wazuh_cluster/wazuh_manager.conf` on the host.
+- **`docker compose restart` does not copy that file into the live config.** Apply it with:
+  `docker exec <mgr> cp /wazuh-config-mount/etc/ossec.conf /var/ossec/etc/ossec.conf && docker exec <mgr> /var/ossec/bin/wazuh-control restart`
+- Check the rules with `wazuh-logtest` by piping in a sample `cgscan.json` line.
+
+## Rules
+
+| ID | Level | Fires on |
+|---|---|---|
+| 100600 | 3 | FIM add/modify in a watched folder (triggers the scan) |
+| 100611 | 2 | clean (exit 0) |
+| 100612 | 7 | PUP (exit 10) |
+| 100613 | 10 | suspicious (exit 20) |
+| 100614 | 12 | malware (exit 30) |
+| 100615 | 5 | scan failed or unverified (exit 2) |
+
+## Notes
+
+- Only watch quiet folders. Every change becomes an alert and a scan.
+- Docker's runc drops `/tmp/runc-process*` files constantly; the agent snippet
+  ignores them. Add other churny patterns the same way.
+- Busy folders such as CI runner `_work` dirs need a batched sweep, not realtime.
+- The wrapper skips files that vanish before scanning, symlinks, and files over 200 MB.
+- Scans run one at a time (flock), with a 120 s timeout.
