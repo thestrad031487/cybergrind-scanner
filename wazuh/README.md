@@ -28,6 +28,8 @@ wazuh-docker on TheStrad-HPZ230, Wazuh 4.14.3 on both.
 | `manager/cgscan_rules.xml` | manager: `/var/ossec/etc/rules/cgscan_rules.xml`, `wazuh:wazuh`, mode 660 |
 | `cgscan-sweep` | agent: `/usr/local/sbin/cgscan-sweep`, `root:root`, mode 755 |
 | `agent/systemd/cgscan-sweep.{service,timer}` | agent: `/etc/systemd/system/` |
+| `cgscan-bloom-rebuild` | agent: `/usr/local/sbin/cgscan-bloom-rebuild`, `root:root`, mode 755 |
+| `agent/systemd/cgscan-bloom-rebuild.{service,timer}` | agent: `/etc/systemd/system/` |
 
 ## Agent setup
 
@@ -85,3 +87,21 @@ Run it by hand with `sudo systemctl start cgscan-sweep.service`, then check
   ignores them. Add other churny patterns the same way.
 - The wrapper skips files that vanish before scanning, symlinks, and files over 200 MB.
 - Scans run one at a time (flock), with a 120 s timeout.
+
+## Allowlist rebuild
+
+The allowlist tier trusts a Bloom filter of this host's own system binaries. A
+weekly timer (Sundays about 04:30 America/Chicago) runs `cgscan-bloom-rebuild`:
+
+1. `debsums -s` first. If any package file under `/usr/{bin,sbin,lib,libexec}`
+   has changed, it does **not** rebuild and logs an exit-2 line instead, which
+   rule 100615 alerts on. A tampered binary never gets allowlisted.
+2. Hashes those folders as root, builds the bloom as `cgscan` in
+   `/var/lib/cgscan/build/` (`cgscan:cgscan` 700), then moves it to
+   `/var/lib/cgscan/server.bloom` as `root:cgscan` 640. The scanner can read it
+   but can't change it.
+3. Refuses to swap in a bloom with fewer than 1000 hashes.
+
+The scanner finds it through `CGSCAN_NSRL_BLOOM=/var/lib/cgscan/server.bloom`
+in `/opt/cgscan/.env`. Run it by hand with
+`sudo systemctl start cgscan-bloom-rebuild.service`.

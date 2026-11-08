@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""cgscan-bloom-rebuild: rebuild this host's known-good allowlist bloom.
+
+Runs `debsums -s` first. If any package file under /usr/{bin,sbin,lib,libexec}
+has changed, it does NOT rebuild, because that would allowlist a tampered
+binary. It logs an exit_code 2 line instead, which Wazuh rule 100615 alerts on.
+
+Otherwise it hashes those folders as root, has the unprivileged cgscan user
+build the bloom in a scratch folder, and moves the result into place as
+root:cgscan 640 so the scanner can read it but cannot change it.
+
+Install:  sudo install -o root -g root -m 755 wazuh/cgscan-bloom-rebuild /usr/local/sbin/cgscan-bloom-rebuild
+Point the scanner at it with CGSCAN_NSRL_BLOOM=/var/lib/cgscan/server.bloom in /opt/cgscan/.env
+"""
+import grp, hashlib, json, os, re, stat, subprocess, sys, time
+from datetime import datetime, timezone
+
+LOG = "/var/log/cgscan/cgscan.json"
+BASE = "/var/lib/cgscan"                 # root:cgscan 750
+BUILD_DIR = os.path.join(BASE, "build")  # cgscan:cgscan 700
+OUT = os.path.join(BASE, "server.bloom")
+DIRS = ["/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec"]
+CHANGED = re.compile(r"changed file /usr/(s?bin|lib|libexec)/")
+MIN_HASHES = 1000                        # refuse to swap in an obviously broken bloom
+BUILD = ["/usr/sbin/runuser", "-u", "cgscan", "--", "/opt/cgscan/.venv/bin/python",
+         "/opt/cgscan/scripts/build_bloom_from_hashes.py"]
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent",
+       "PYTHONPATH": "/opt/cgscan"}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def log(rec):
+    rec = {"logged": now(), **rec}
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"cgscan": rec}, separators=(",", ":")) + "\n")
+
+
+def fail(msg):
+    log({"source": "bloom", "target": "bloom-rebuild", "verdict": "Error",
+         "exit_code": 2, "hits": "", "errors": msg})
+    print(msg, file=sys.stderr)
+    return 1
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def main():
+    start = time.time()
+
+    try:
+        ds = subprocess.run(["debsums", "-s"], capture_output=True, text=True, timeout=3600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return fail(f"debsums could not run: {e}")
+    changed = [l for l in (ds.stdout + ds.stderr).splitlines() if CHANGED.search(l)]
+    if changed:
+        return fail(f"debsums: {len(changed)} changed package file(s) under /usr, "
+                    f"bloom NOT rebuilt; first: {changed[0][:200]}")
+
+    hashes = set()
+    for top in DIRS:
+        for root, _dirs, files in os.walk(top):  # os.walk doesn't follow symlinked dirs
+            for name in files:
+                p = os.path.join(root, name)
+                try:
+                    if not stat.S_ISREG(os.lstat(p).st_mode):
+                        continue
+                    hashes.add(sha256_of(p))
+                except OSError:
+                    continue
+    if len(hashes) < MIN_HASHES:
+        return fail(f"only {len(hashes)} hashes found, refusing to replace the bloom")
+
+    gid = grp.getgrnam("cgscan").gr_gid
+    lst = os.path.join(BUILD_DIR, "hashes.txt")
+    tmp = os.path.join(BUILD_DIR, "server.bloom.new")
+    with open(lst, "w") as f:
+        f.write("\n".join(sorted(hashes)) + "\n")
+    os.chown(lst, 0, gid)
+    os.chmod(lst, 0o640)
+    try:
+        r = subprocess.run(BUILD + [lst, tmp], cwd="/opt/cgscan", env=ENV,
+                           capture_output=True, text=True, timeout=900)
+    finally:
+        os.remove(lst)
+    if r.returncode != 0 or not os.path.exists(tmp):
+        return fail(f"bloom build failed: {(r.stderr or r.stdout).strip()[-200:]}")
+
+    os.replace(tmp, OUT)
+    os.chown(OUT, 0, gid)
+    os.chmod(OUT, 0o640)
+    log({"source": "bloom", "kind": "bloom_rebuild", "hashes": len(hashes),
+         "duration_s": round(time.time() - start)})
+    print(f"rebuilt {OUT} with {len(hashes)} hashes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

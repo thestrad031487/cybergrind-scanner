@@ -1,0 +1,8 @@
+[Unit]
+Description=Rebuild the cybergrind-scanner known-good allowlist from package-verified system files
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cgscan-bloom-rebuild
+Nice=10
+IOSchedulingClass=idle

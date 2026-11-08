@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly rebuild of the cybergrind-scanner allowlist bloom
+
+[Timer]
+OnCalendar=Sun *-*-* 04:30:00 America/Chicago
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
