@@ -1,0 +1,129 @@
+#!/usr/bin/python3
+"""cgscan-sweep: scan files that changed recently in busy folders.
+
+For folders too noisy for realtime FIM, like CI runner _work dirs. Runs as
+root from a systemd timer, finds regular files modified in the last
+WINDOW_HOURS, and hands the list to ONE cgscan process running as the
+unprivileged cgscan user.
+
+Flagged or failed files are written one per line to the same cgscan.json the
+realtime wrapper uses, so the existing Wazuh rules (100610-100615) alert on
+them. Each run also writes one summary line (kind=summary, no exit_code field)
+that rules 100620/100621 pick up.
+
+Install:  sudo install -o root -g root -m 755 wazuh/cgscan-sweep /usr/local/sbin/cgscan-sweep
+Usage:    cgscan-sweep DIR [DIR ...]
+"""
+import json, os, stat, subprocess, sys, time
+from datetime import datetime, timezone
+
+LOG = "/var/log/cgscan/cgscan.json"
+WINDOW_HOURS = 25          # a little over a day, so a late timer run doesn't leave gaps
+MAX_FILES = 2000           # cap per run: bounds runtime and MalwareBazaar lookups
+MAX_BYTES = 200 * 1024 * 1024
+MAX_ERROR_LINES = 25       # if the API is down, don't log one error line per file
+TIMEOUT = 3600
+SCAN = ["/usr/sbin/runuser", "-u", "cgscan", "--",
+        "/opt/cgscan/.venv/bin/python", "-m", "cgscan.cli", "--files-from", "-", "--json"]
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+EXIT_FOR = {"Malware": 30, "Suspicious": 20, "Pup": 10, "Clean": 0}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def log(rec):
+    rec = {"logged": now(), **rec}
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"cgscan": rec}, separators=(",", ":")) + "\n")
+
+
+def recent_files(dirs, cutoff):
+    """Regular files (no symlinks) under dirs with mtime >= cutoff, newest first."""
+    found = []
+    for top in dirs:
+        for root, dnames, fnames in os.walk(top):
+            dnames[:] = [d for d in dnames if d != ".git"]
+            for name in fnames:
+                if "\n" in name:
+                    continue  # can't go through a newline-separated list
+                p = os.path.join(root, name)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_mtime < cutoff or st.st_size > MAX_BYTES:
+                    continue
+                found.append((st.st_mtime, p))
+    found.sort(reverse=True)
+    return [p for _, p in found]
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
+        return 2
+    dirs = [d for d in args if os.path.isdir(d)]
+    missing = [d for d in args if not os.path.isdir(d)]
+    start = time.time()
+
+    files = recent_files(dirs, start - WINDOW_HOURS * 3600)
+    summary = {
+        "source": "sweep", "kind": "summary",
+        "dirs": " ".join(dirs), "missing_dirs": " ".join(missing),
+        "found": len(files), "truncated": len(files) > MAX_FILES,
+        "scanned": 0, "skipped": 0, "flagged": 0, "errors": 0, "worst_exit": 0,
+    }
+    files = files[:MAX_FILES]
+
+    if files:
+        failure = None
+        try:
+            proc = subprocess.run(SCAN, input="\n".join(files) + "\n", cwd="/opt/cgscan",
+                                  env=ENV, capture_output=True, text=True, timeout=TIMEOUT)
+            rep = json.loads(proc.stdout)
+        except subprocess.TimeoutExpired:
+            failure = f"sweep timed out after {TIMEOUT}s"
+        except json.JSONDecodeError:
+            failure = (proc.stderr.strip() or "no JSON from scanner")[-300:]
+
+        if failure:
+            # One run-level error line, so rule 100615 still alerts.
+            log({"source": "sweep", "target": " ".join(dirs), "verdict": "Error",
+                 "exit_code": 2, "hits": "", "errors": failure})
+            summary["errors"] = 1
+            summary["worst_exit"] = 2
+        else:
+            s = rep.get("summary", {})
+            summary["scanned"] = s.get("files", 0)
+            summary["skipped"] = s.get("skipped", 0)
+            summary["flagged"] = s.get("pup", 0) + s.get("suspicious", 0) + s.get("malware", 0)
+            summary["errors"] = s.get("with_errors", 0)
+            summary["worst_exit"] = rep.get("exit_code", 2)
+            error_lines = 0
+            for r in rep.get("results", []):
+                hits = "; ".join(f"{p['name']} ({p['weight']})" for p in r.get("properties", []))
+                errs = "; ".join(r.get("errors", []))
+                code = EXIT_FOR.get(r.get("verdict"), 2)
+                verdict = r.get("verdict", "Error")
+                if code == 0:
+                    if not errs:
+                        continue
+                    code, verdict = 2, "Error"
+                    error_lines += 1
+                    if error_lines > MAX_ERROR_LINES:
+                        continue
+                log({"source": "sweep", "target": r.get("path", ""), "verdict": verdict,
+                     "exit_code": code, "hits": hits, "errors": errs})
+
+    summary["duration_s"] = round(time.time() - start)
+    log(summary)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

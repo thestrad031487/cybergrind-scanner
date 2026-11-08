@@ -26,6 +26,8 @@ wazuh-docker on TheStrad-HPZ230, Wazuh 4.14.3 on both.
 | `agent/cgscan_agent_ossec.xml` | agent: appended to `/var/ossec/etc/ossec.conf` |
 | `manager/cgscan_manager_ossec.xml` | manager: appended to `ossec.conf` |
 | `manager/cgscan_rules.xml` | manager: `/var/ossec/etc/rules/cgscan_rules.xml`, `wazuh:wazuh`, mode 660 |
+| `cgscan-sweep` | agent: `/usr/local/sbin/cgscan-sweep`, `root:root`, mode 755 |
+| `agent/systemd/cgscan-sweep.{service,timer}` | agent: `/etc/systemd/system/` |
 
 ## Agent setup
 
@@ -37,6 +39,9 @@ wazuh-docker on TheStrad-HPZ230, Wazuh 4.14.3 on both.
    `echo '{"version":1,"command":"add","parameters":{"alert":{"syscheck":{"path":"/usr/bin/ls"}}}}' | sudo /var/ossec/active-response/bin/cgscan-ar`
 6. Append the agent snippet, restart `wazuh-agent`, and check `ossec.log` for
    "Monitoring path" lines and "Analyzing file: '/var/log/cgscan/cgscan.json'".
+7. If any watched or swept folder is under a `750` home directory, give `cgscan`
+   traverse-only access: `setfacl -m u:cgscan:x /home/<user>`. Check first that
+   nothing secret in that home is world-readable, because `cgscan` can now reach it by path.
 
 ## Manager setup (wazuh-docker)
 
@@ -56,12 +61,27 @@ wazuh-docker on TheStrad-HPZ230, Wazuh 4.14.3 on both.
 | 100613 | 10 | suspicious (exit 20) |
 | 100614 | 12 | malware (exit 30) |
 | 100615 | 5 | scan failed or unverified (exit 2) |
+| 100620 | 3 | nightly sweep summary |
+| 100621 | 5 | sweep hit its file cap, some changed files skipped |
+
+## Nightly sweep
+
+Busy folders (CI runner `_work` dirs) are too noisy for realtime FIM, so a
+systemd timer runs `cgscan-sweep` at about 03:17. It finds regular files changed
+in the last 25 hours (skipping `.git`, symlinks and files over 200 MB), newest
+first, capped at 2000 per run, and passes the list to one scanner process via
+`cgscan --files-from -`. Flagged or failed files get one log line each, so rules
+100610-100615 alert on them like realtime results. Every run also writes one
+summary line, which rules 100620/100621 pick up. If the scanner fails outright,
+the sweep logs one exit-2 line instead of one per file.
+
+Run it by hand with `sudo systemctl start cgscan-sweep.service`, then check
+`journalctl -u cgscan-sweep` and the end of `cgscan.json`.
 
 ## Notes
 
 - Only watch quiet folders. Every change becomes an alert and a scan.
 - Docker's runc drops `/tmp/runc-process*` files constantly; the agent snippet
   ignores them. Add other churny patterns the same way.
-- Busy folders such as CI runner `_work` dirs need a batched sweep, not realtime.
 - The wrapper skips files that vanish before scanning, symlinks, and files over 200 MB.
 - Scans run one at a time (flock), with a 120 s timeout.

@@ -1,0 +1,10 @@
+[Unit]
+Description=cybergrind-scanner sweep of recently changed files in CI runner work dirs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cgscan-sweep /home/thestrad/actions-runner/_work /home/thestrad/actions-runner-aistack/_work /home/thestrad/actions-runner-shelter/_work
+Nice=10
+IOSchedulingClass=idle

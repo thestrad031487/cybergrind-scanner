@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly cybergrind-scanner sweep of CI runner work dirs
+
+[Timer]
+OnCalendar=*-*-* 03:17
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

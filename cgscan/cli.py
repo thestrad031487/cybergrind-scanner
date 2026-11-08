@@ -25,11 +25,17 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def scan_path(target: Path, checks) -> list[ScanResult]:
-    if target.is_file():
-        files = [target]
+def read_file_list(src: str) -> list[Path]:
+    """Newline-separated paths from a file, or from stdin when src is '-'.
+    Blank lines are ignored."""
+    if src == "-":
+        text = sys.stdin.read()
     else:
-        files = [p for p in target.rglob("*") if p.is_file()]
+        text = Path(src).read_text(encoding="utf-8", errors="surrogateescape")
+    return [Path(line.rstrip("\r")) for line in text.split("\n") if line.strip()]
+
+
+def scan_files(files: list[Path], checks) -> list[ScanResult]:
     results = []
     for f in files:
         r = ScanResult(path=f)
@@ -41,6 +47,14 @@ def scan_path(target: Path, checks) -> list[ScanResult]:
                 r.errors.append(f"{c.name}: {e}")
         results.append(r)
     return results
+
+
+def scan_path(target: Path, checks) -> list[ScanResult]:
+    if target.is_file():
+        files = [target]
+    else:
+        files = [p for p in target.rglob("*") if p.is_file()]
+    return scan_files(files, checks)
 
 
 def worst_verdict(results: list[ScanResult]) -> Verdict:
@@ -70,8 +84,8 @@ def result_to_dict(r: ScanResult) -> dict:
     }
 
 
-def build_report(target: Path, results: list[ScanResult], include_clean: bool,
-                 started: str) -> dict:
+def build_report(target, results: list[ScanResult], include_clean: bool,
+                 started: str, skipped: int = 0) -> dict:
     counts = {v.label().lower(): 0 for v in Verdict}
     for r in results:
         counts[r.verdict.label().lower()] += 1
@@ -89,12 +103,13 @@ def build_report(target: Path, results: list[ScanResult], include_clean: bool,
             "files": len(results),
             **counts,
             "with_errors": sum(1 for r in results if r.errors),
+            "skipped": skipped,
         },
         "results": [result_to_dict(r) for r in shown],
     }
 
 
-def _fatal(msg: str, target: Path, as_json: bool, started: str) -> int:
+def _fatal(msg: str, target, as_json: bool, started: str) -> int:
     if as_json:
         print(json.dumps({
             "scanner": "cybergrind-scanner",
@@ -112,27 +127,54 @@ def _fatal(msg: str, target: Path, as_json: bool, started: str) -> int:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="cgscan", description="CyberGrind property-based scanner")
-    ap.add_argument("target", type=Path, help="file or directory to scan")
+    ap.add_argument("target", type=Path, nargs="?", help="file or directory to scan")
+    ap.add_argument("--files-from", metavar="FILE",
+                    help="scan the newline-separated paths in FILE ('-' for stdin) instead of a target")
     ap.add_argument("--rules", type=Path, default=Path(__file__).parent.parent / "rules")
     ap.add_argument("--json", action="store_true", help="print a JSON report to stdout")
     ap.add_argument("--all", action="store_true", help="include clean files in JSON output")
     args = ap.parse_args(argv)
+    if (args.target is None) == (args.files_from is None):
+        ap.error("give either a target or --files-from, not both")
     started = _now()
+    label = args.target if args.target is not None else f"files-from:{args.files_from}"
+    skipped = 0
 
-    if not args.target.exists():
-        return _fatal(f"target does not exist: {args.target}", args.target, args.json, started)
+    if args.files_from is not None:
+        try:
+            listed = read_file_list(args.files_from)
+        except OSError as e:
+            return _fatal(f"cannot read file list: {e}", label, args.json, started)
+        # Files can vanish between listing and scanning (CI churn); skip them, but count them.
+        files = []
+        for p in listed:
+            try:
+                if p.is_file() and not p.is_symlink():
+                    files.append(p)
+                    continue
+            except OSError:
+                pass
+            skipped += 1
+    else:
+        try:
+            exists = args.target.exists()
+        except PermissionError:
+            return _fatal(f"permission denied: {args.target}", label, args.json, started)
+        if not exists:
+            return _fatal(f"target does not exist: {args.target}", label, args.json, started)
+        files = None
 
     load_env()
     try:
         checks = [AllowlistCheck(), YaraCheck(args.rules), HashCheck(), FuzzyCheck()]
     except Exception as e:
-        return _fatal(f"failed to initialise checks: {e}", args.target, args.json, started)
+        return _fatal(f"failed to initialise checks: {e}", label, args.json, started)
 
-    results = scan_path(args.target, checks)
+    results = scan_files(files, checks) if files is not None else scan_path(args.target, checks)
     code = exit_code_for(results)
 
     if args.json:
-        print(json.dumps(build_report(args.target, results, args.all, started), indent=2))
+        print(json.dumps(build_report(label, results, args.all, started, skipped), indent=2))
         return code
 
     flagged = [r for r in results if r.verdict > Verdict.CLEAN]
@@ -143,7 +185,8 @@ def main(argv=None):
     for r in results:
         for err in r.errors:
             print(f"[ERROR] {r.path}: {err}", file=sys.stderr)
-    print(f"\nScanned {len(results)} file(s), {len(flagged)} flagged. Exit {code}.")
+    extra = f", {skipped} skipped" if skipped else ""
+    print(f"\nScanned {len(results)} file(s), {len(flagged)} flagged{extra}. Exit {code}.")
     return code
 
 
