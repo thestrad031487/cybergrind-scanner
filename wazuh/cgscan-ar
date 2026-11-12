@@ -2,21 +2,43 @@
 """cgscan-ar: Wazuh active response for cybergrind-scanner.
 
 wazuh-execd passes one JSON message on stdin. For FIM alerts we take
-syscheck.path, scan that one file as the unprivileged cgscan user, and
-append a one-line JSON record to LOG for the agent's logcollector.
+syscheck.path, snapshot that file into a private folder the unprivileged
+cgscan user can read, scan the copy as cgscan, and append a one-line JSON
+record (with the ORIGINAL path) to LOG for the agent's logcollector.
+
+Why a snapshot: most /tmp files are mode 600 and owned by other users
+(mktemp, apt, cups), so cgscan can't open them directly, and many vanish
+within a second. Root copies the bytes; cgscan only ever sees the copy.
+
+The copy is made safely: the file is opened with O_NOFOLLOW, must be a
+regular file, and its real path (read back from /proc/self/fd) must still
+be inside a watched folder. A swapped-in symlink or a symlinked parent
+folder can't trick root into copying something like /etc/shadow.
+
+MalwareBazaar budget: at most MB_DAILY_BUDGET hash lookups per UTC day.
+Past that, hash lookups pause (other checks still run), each result gets a
+note, and one exit-2 line is logged so Wazuh rule 100615 alerts once.
 
 Install on the agent:
   sudo install -o root -g wazuh -m 750 wazuh/cgscan-ar /var/ossec/active-response/bin/cgscan-ar
+Needs /var/lib/cgscan/snap (root:cgscan 750).
 """
-import fcntl, json, os, subprocess, sys
+import errno, fcntl, grp, json, os, shutil, stat, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 
 LOG = "/var/log/cgscan/cgscan.json"
 LOCK = "/run/cgscan-ar.lock"
+STATE = "/var/lib/cgscan"
+SNAP_BASE = os.path.join(STATE, "snap")
+BUDGET_FILE = os.path.join(STATE, "mb-budget.json")
+MB_DAILY_BUDGET = 1500
+ALLOWED_ROOTS = ("/tmp", "/var/tmp", "/dev/shm", "/home/thestrad/Downloads")
 MAX_BYTES = 200 * 1024 * 1024
 TIMEOUT = 120
+STALE_SNAP_S = 3600
 SCAN = ["/usr/sbin/runuser", "-u", "cgscan", "--",
         "/opt/cgscan/.venv/bin/python", "-m", "cgscan.cli"]
+SCAN_CWD = "/opt/cgscan"
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
 
 
@@ -30,19 +52,109 @@ def log(rec):
         f.write(json.dumps({"cgscan": rec}, separators=(",", ":")) + "\n")
 
 
-def scan(path, source):
+def under_allowed(real):
+    real = real.removesuffix(" (deleted)")
+    return any(real == r or real.startswith(r + "/") for r in ALLOWED_ROOTS)
+
+
+def clean_stale_snapshots():
+    cutoff = time.time() - STALE_SNAP_S
     try:
-        proc = subprocess.run(SCAN + [path, "--json"], cwd="/opt/cgscan", env=ENV,
+        entries = os.scandir(SNAP_BASE)
+    except OSError:
+        return
+    with entries:
+        for e in entries:
+            try:
+                if e.stat(follow_symlinks=False).st_mtime < cutoff:
+                    shutil.rmtree(e.path, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def snapshot(path, gid):
+    """Copy path into a fresh private folder readable by the cgscan group.
+
+    Returns (snap_dir, snap_file), or None when there's nothing to scan
+    (file gone, symlink, not a regular file). Raises ValueError with a
+    reason for files we deliberately refuse."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENXIO):
+            return None  # symlink, path component changed, or socket/FIFO trick
+        raise
+    snap_dir = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        real = os.readlink(f"/proc/self/fd/{fd}")
+        if not under_allowed(real):
+            raise ValueError(f"resolves outside watched folders: {real[:120]}")
+        if st.st_size > MAX_BYTES:
+            raise ValueError("file larger than 200 MB, not scanned")
+        snap_dir = tempfile.mkdtemp(dir=SNAP_BASE)
+        os.chown(snap_dir, 0, gid)
+        os.chmod(snap_dir, 0o750)
+        dst = os.path.join(snap_dir, os.path.basename(path) or "file")
+        out_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(out_fd, "wb") as out, os.fdopen(os.dup(fd), "rb") as src:
+            shutil.copyfileobj(src, out, 1 << 20)
+        os.chown(dst, 0, gid)
+        os.chmod(dst, 0o640)
+        return snap_dir, dst
+    except BaseException:
+        if snap_dir:
+            shutil.rmtree(snap_dir, ignore_errors=True)
+        raise
+    finally:
+        os.close(fd)
+
+
+def take_budget():
+    """Count one MalwareBazaar lookup. Returns (allowed, first_time_over_today).
+    Caller holds LOCK, so this read-modify-write can't race."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    try:
+        with open(BUDGET_FILE) as f:
+            b = json.load(f)
+    except (OSError, ValueError):
+        b = {}
+    if b.get("date") != today:
+        b = {"date": today, "count": 0, "warned": False}
+    allowed = b["count"] < MB_DAILY_BUDGET
+    first_over = False
+    if allowed:
+        b["count"] += 1
+    elif not b.get("warned"):
+        b["warned"] = first_over = True
+    tmp = BUDGET_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(b, f)
+    os.replace(tmp, BUDGET_FILE)
+    return allowed, first_over
+
+
+def scan(snap_file, original, env, note):
+    base = {"source": "realtime", "target": original}
+    if note:
+        base["note"] = note
+    try:
+        proc = subprocess.run(SCAN + [snap_file, "--json"], cwd=SCAN_CWD, env=env,
                               capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
-        log({"source": source, "target": path, "verdict": "Error", "exit_code": 2,
-             "hits": "", "errors": f"scan timed out after {TIMEOUT}s"})
+        log({**base, "verdict": "Error", "exit_code": 2, "hits": "",
+             "errors": f"scan timed out after {TIMEOUT}s"})
         return
     try:
         rep = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        log({"source": source, "target": path, "verdict": "Error", "exit_code": 2,
-             "hits": "", "errors": (proc.stderr.strip() or "no JSON from scanner")[-300:]})
+        msg = (proc.stderr.strip() or "no JSON from scanner")[-300:]
+        log({**base, "verdict": "Error", "exit_code": 2, "hits": "",
+             "errors": msg.replace(snap_file, original)})
         return
     hits, errors = [], []
     for r in rep.get("results", []):
@@ -50,10 +162,11 @@ def scan(path, source):
         errors += r.get("errors", [])
     if rep.get("error"):
         errors.append(rep["error"])
-    log({"source": source, "target": path,
+    log({**base,
          "verdict": rep.get("verdict") or "Error",
          "exit_code": rep.get("exit_code", proc.returncode),
-         "hits": "; ".join(hits), "errors": "; ".join(errors)})
+         "hits": "; ".join(hits),
+         "errors": "; ".join(errors).replace(snap_file, original)})
 
 
 def main():
@@ -69,16 +182,39 @@ def main():
                .get("syscheck", {}).get("path"))
     if not path:
         return
+    gid = grp.getgrnam("cgscan").gr_gid
+
     with open(LOCK, "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        # Re-check after waiting for the lock: /tmp files often vanish quickly.
-        if not os.path.isfile(path) or os.path.islink(path):
-            return
-        if os.path.getsize(path) > MAX_BYTES:
+        fcntl.flock(lk, fcntl.LOCK_EX)  # one scan at a time
+        clean_stale_snapshots()
+        try:
+            snap = snapshot(path, gid)
+        except ValueError as e:
             log({"source": "realtime", "target": path, "verdict": "Skipped",
-                 "exit_code": 2, "hits": "", "errors": "file larger than 200 MB, not scanned"})
+                 "exit_code": 2, "hits": "", "errors": str(e)})
             return
-        scan(path, "realtime")
+        except OSError as e:
+            log({"source": "realtime", "target": path, "verdict": "Error",
+                 "exit_code": 2, "hits": "", "errors": f"snapshot failed: {e.strerror}"})
+            return
+        if snap is None:
+            return
+        snap_dir, snap_file = snap
+        try:
+            env, note = dict(ENV), ""
+            allowed, first_over = take_budget()
+            if not allowed:
+                # load_env() never overwrites, so an empty key here disables HashCheck.
+                env["CGSCAN_MB_KEY"] = ""
+                note = "hash lookup skipped: daily MalwareBazaar budget reached"
+                if first_over:
+                    log({"source": "realtime", "target": "malwarebazaar-budget",
+                         "verdict": "Error", "exit_code": 2, "hits": "",
+                         "errors": f"{MB_DAILY_BUDGET} lookups today; hash checks paused "
+                                   "until 00:00 UTC (other checks still run)"})
+            scan(snap_file, path, env, note)
+        finally:
+            shutil.rmtree(snap_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

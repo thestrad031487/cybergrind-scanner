@@ -5,6 +5,7 @@
     <directories realtime="yes" check_all="yes">/tmp,/var/tmp,/dev/shm</directories>
     <directories realtime="yes" check_all="yes">/home/thestrad/Downloads</directories>
     <ignore type="sregex">^/tmp/runc-process</ignore>
+    <ignore type="sregex">^/tmp/containerd-mount</ignore>
   </syscheck>
   <localfile>
     <log_format>json</log_format>

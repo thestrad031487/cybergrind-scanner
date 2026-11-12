@@ -85,8 +85,23 @@ Run it by hand with `sudo systemctl start cgscan-sweep.service`, then check
 - Only watch quiet folders. Every change becomes an alert and a scan.
 - Docker's runc drops `/tmp/runc-process*` files constantly; the agent snippet
   ignores them. Add other churny patterns the same way.
-- The wrapper skips files that vanish before scanning, symlinks, and files over 200 MB.
+- Most `/tmp` files are mode 600 and owned by other users, so the wrapper
+  snapshots each file as root into `/var/lib/cgscan/snap/` (`root:cgscan` 750),
+  scans the copy as `cgscan`, and deletes it. The file is opened with
+  `O_NOFOLLOW`, must be a regular file, and its real path (from
+  `/proc/self/fd`) must be inside a watched folder, so a swapped-in symlink
+  can't get root to copy something like `/etc/shadow`. Keep `ALLOWED_ROOTS` in
+  the wrapper in line with the FIM folders.
+- Files that vanish first, symlinks, FIFOs and devices are skipped quietly;
+  files over 200 MB or outside the watched folders are logged as skipped (exit 2).
+- MalwareBazaar budget: 1500 lookups per UTC day from realtime scans. Past
+  that, hash lookups pause until midnight UTC (other checks still run), results
+  carry a `note`, and one exit-2 line fires rule 100615 once. Counter lives in
+  `/var/lib/cgscan/mb-budget.json`.
 - Scans run one at a time (flock), with a 120 s timeout.
+- `/tmp/containerd-mount*` is ignored: containerd mounts whole image
+  filesystems there during builds (~8,000 files per build, Nov 2026). Image
+  contents are better scanned as images (syft/grype in CI), not file by file.
 
 ## Allowlist rebuild
 
