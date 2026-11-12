@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh cybergrind-scanner YARA rules from YARA Forge (gated)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cgscan-yara-update
+Nice=10
+IOSchedulingClass=idle

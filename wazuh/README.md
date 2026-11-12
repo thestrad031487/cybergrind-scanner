@@ -30,6 +30,8 @@ wazuh-docker on TheStrad-HPZ230, Wazuh 4.14.3 on both.
 | `agent/systemd/cgscan-sweep.{service,timer}` | agent: `/etc/systemd/system/` |
 | `cgscan-bloom-rebuild` | agent: `/usr/local/sbin/cgscan-bloom-rebuild`, `root:root`, mode 755 |
 | `agent/systemd/cgscan-bloom-rebuild.{service,timer}` | agent: `/etc/systemd/system/` |
+| `cgscan-yara-update` | agent: `/usr/local/sbin/cgscan-yara-update`, `root:root`, mode 755 |
+| `agent/systemd/cgscan-yara-update.{service,timer}` | agent: `/etc/systemd/system/` |
 
 ## Agent setup
 
@@ -120,3 +122,34 @@ weekly timer (Sundays about 04:30 America/Chicago) runs `cgscan-bloom-rebuild`:
 The scanner finds it through `CGSCAN_NSRL_BLOOM=/var/lib/cgscan/server.bloom`
 in `/opt/cgscan/.env`. Run it by hand with
 `sudo systemctl start cgscan-bloom-rebuild.service`.
+
+## YARA rules
+
+The scanner loads one precompiled file, `/var/lib/cgscan/rules.yarc`
+(`root:cgscan` 640), set by `CGSCAN_YARA_COMPILED` in `/opt/cgscan/.env`.
+Loading ~5,000 rules this way takes well under a second per scan. If the file
+is missing, every scan fails with exit 2, so a broken setup is loud, not silent.
+
+It holds the repo's own `rules/*.yar` plus YARA Forge's core package. Public
+rules carry a 0-100 `score` instead of a `weight`: 80+ maps to Malware, 60-79
+to Suspicious, 40-59 to PUP, under 40 is ignored. An explicit `weight` meta wins.
+
+Vendor rules are under mixed licenses (DRL 1.1, Elastic License, others): fine
+for personal use, never committed (`rules/vendor/` is gitignored).
+
+A weekly timer (Sundays about 05:00 America/Chicago) runs `cgscan-yara-update`:
+
+1. Downloads the latest core package (HTTPS, 50 MB cap) and takes out only
+   `yara-rules-core.yar`, by name.
+2. Compiles it with the repo rules as `cgscan`.
+3. Gates with the new rules: at least 1,000 rules, an EICAR canary must come
+   back Malware, and the host's own `/usr/bin`, `/usr/sbin`, `/usr/lib` files
+   must produce zero hits.
+4. Only then installs the new `rules.yarc` as a root-written copy.
+
+Any failure keeps the current rules and logs an exit-2 line (rule 100615).
+Success logs a `kind: yara_update` line. Run by hand with
+`sudo systemctl start cgscan-yara-update.service`.
+
+Lesson from setup: copy rule files with a hash check before installing.
+An `scp` still in progress once left a truncated copy that failed to compile.

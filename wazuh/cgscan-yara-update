@@ -1,0 +1,193 @@
+#!/usr/bin/python3
+"""cgscan-yara-update: refresh the YARA rules from YARA Forge (core package).
+
+1. Download the latest core package over HTTPS (size-capped) and take out the
+   single yara-rules-core.yar by name. No paths from the zip are ever used.
+2. Compile it together with the repo's own rules AS cgscan into a candidate .yarc.
+3. Gates, also run as cgscan, using the candidate rules:
+   - at least MIN_RULES rules compiled
+   - an EICAR canary must come back Malware (rules load and match)
+   - known-good system binaries must produce zero hits, so a bad upstream
+     release can't flood Wazuh with false positives
+4. Only then swap in the new source and /var/lib/cgscan/rules.yarc
+   (root:cgscan 640, written by root, never owned by cgscan).
+
+Any failure keeps the current rules and logs an exit_code 2 line, which Wazuh
+rule 100615 alerts on. Success logs one kind=yara_update line.
+
+Install:  sudo install -o root -g root -m 755 wazuh/cgscan-yara-update /usr/local/sbin/cgscan-yara-update
+Scanner:  CGSCAN_YARA_COMPILED=/var/lib/cgscan/rules.yarc in /opt/cgscan/.env
+"""
+import grp, hashlib, io, json, os, re, shutil, subprocess, sys, time, urllib.request, zipfile
+from datetime import datetime, timezone
+
+URL = "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip"
+MEMBER = "yara-rules-core.yar"
+MAX_ZIP = 50 * 1024 * 1024
+MAX_YAR = 100 * 1024 * 1024
+MIN_RULES = 1000
+LOG = "/var/log/cgscan/cgscan.json"
+BASE = "/var/lib/cgscan"
+SRC_DIR = os.path.join(BASE, "yara-src")      # live vendor source, root:cgscan 750
+STAGE_DIR = os.path.join(BASE, "yara-stage")  # candidate vendor source, root:cgscan 750
+BUILD_DIR = os.path.join(BASE, "build")       # cgscan:cgscan 700
+OUT = os.path.join(BASE, "rules.yarc")
+REPO = "/opt/cgscan"
+KNOWN_GOOD = ["/usr/bin", "/usr/sbin", "/usr/lib"]
+AS_CGSCAN = ["/usr/sbin/runuser", "-u", "cgscan", "--"]
+PY = "/opt/cgscan/.venv/bin/python"
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!H+H*"
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def log(rec):
+    rec = {"logged": now(), **rec}
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"cgscan": rec}, separators=(",", ":")) + "\n")
+
+
+def fail(msg):
+    log({"source": "yara", "target": "yara-update", "verdict": "Error",
+         "exit_code": 2, "hits": "", "errors": msg[:400]})
+    print(msg, file=sys.stderr)
+    return 1
+
+
+def download():
+    req = urllib.request.Request(URL, headers={"User-Agent": "cgscan-yara-update"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = r.read(MAX_ZIP + 1)
+    if len(data) > MAX_ZIP:
+        raise ValueError("download larger than 50 MB")
+    return data
+
+
+def extract(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        members = [i for i in z.infolist()
+                   if not i.is_dir() and os.path.basename(i.filename) == MEMBER]
+        if len(members) != 1:
+            raise ValueError(f"expected one {MEMBER} in the zip, found {len(members)}")
+        if members[0].file_size > MAX_YAR:
+            raise ValueError(f"{MEMBER} larger than 100 MB")
+        return z.read(members[0])
+
+
+def as_cgscan(args, extra_env=None, stdin=None, timeout=600):
+    return subprocess.run(AS_CGSCAN + args, cwd=REPO, env={**ENV, **(extra_env or {})},
+                          input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def known_good_files():
+    files = []
+    for d in KNOWN_GOOD:
+        try:
+            entries = os.scandir(d)
+        except OSError:
+            continue
+        with entries:
+            for e in entries:
+                try:
+                    if e.is_file(follow_symlinks=False) and \
+                            e.stat(follow_symlinks=False).st_size < (50 << 20):
+                        files.append(e.path)
+                except OSError:
+                    continue
+    return files
+
+
+def ensure_dir(path, uid, gid, mode):
+    os.makedirs(path, exist_ok=True)
+    os.chown(path, uid, gid)
+    os.chmod(path, mode)
+
+
+def main():
+    start = time.time()
+    gid = grp.getgrnam("cgscan").gr_gid
+
+    try:
+        yar = extract(download())
+    except Exception as e:
+        return fail(f"download/unpack failed: {e}")
+    sha = hashlib.sha256(yar).hexdigest()
+
+    ensure_dir(SRC_DIR, 0, gid, 0o750)
+    shutil.rmtree(STAGE_DIR, ignore_errors=True)
+    ensure_dir(STAGE_DIR, 0, gid, 0o750)
+    staged = os.path.join(STAGE_DIR, MEMBER)
+    with open(staged, "wb") as f:
+        f.write(yar)
+    os.chown(staged, 0, gid)
+    os.chmod(staged, 0o640)
+
+    cand = os.path.join(BUILD_DIR, "rules.yarc.new")
+    canary = os.path.join(BUILD_DIR, "canary.com")
+    try:
+        b = as_cgscan([PY, f"{REPO}/scripts/build_yara.py", cand, f"{REPO}/rules", STAGE_DIR])
+        if b.returncode != 0:
+            lines = (b.stderr or b.stdout or "no output").strip().splitlines()
+            return fail("compile failed: " + lines[-1][-250:])
+        m = re.search(r"([\d,]+) rules", b.stdout)
+        n = int(m.group(1).replace(",", "")) if m else 0
+        if n < MIN_RULES:
+            return fail(f"only {n} rules compiled, keeping current rules")
+
+        # Gates use only the candidate rules: no allowlist (it would hide hits),
+        # no MalwareBazaar (no reason to spend lookups on known-good files).
+        scan_env = {"CGSCAN_YARA_COMPILED": cand, "CGSCAN_NSRL_BLOOM": "/nonexistent",
+                    "CGSCAN_MB_KEY": ""}
+
+        with open(canary, "wb") as f:
+            f.write(EICAR)
+        os.chmod(canary, 0o644)
+        c = as_cgscan([PY, "-m", "cgscan.cli", canary, "--json"], scan_env, timeout=120)
+        if c.returncode != 30:
+            return fail(f"EICAR canary not detected with the new rules (exit {c.returncode}), "
+                        "keeping current rules")
+
+        files = known_good_files()
+        k = as_cgscan([PY, "-m", "cgscan.cli", "--files-from", "-", "--json"], scan_env,
+                      stdin="\n".join(files) + "\n", timeout=1800)
+        try:
+            rep = json.loads(k.stdout)
+        except json.JSONDecodeError:
+            return fail("known-good scan gave no JSON: " + k.stderr.strip()[-200:])
+        s = rep.get("summary", {})
+        flagged = s.get("pup", 0) + s.get("suspicious", 0) + s.get("malware", 0)
+        if flagged:
+            names = sorted({p["name"] for r in rep.get("results", [])
+                            for p in r.get("properties", [])})
+            return fail(f"new rules flag {flagged} known-good file(s), keeping current rules; "
+                        f"rules: {', '.join(names[:5])}")
+
+        # Swap in. The live .yarc is a root-written copy, never the file cgscan built.
+        tmp_out = OUT + ".tmp"
+        shutil.copyfile(cand, tmp_out)
+        os.chown(tmp_out, 0, gid)
+        os.chmod(tmp_out, 0o640)
+        os.replace(staged, os.path.join(SRC_DIR, MEMBER))
+        os.replace(tmp_out, OUT)
+    except subprocess.TimeoutExpired as e:
+        return fail(f"timed out: {' '.join(map(str, e.cmd))[-120:]}")
+    finally:
+        for p in (cand, canary, OUT + ".tmp"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        shutil.rmtree(STAGE_DIR, ignore_errors=True)
+
+    log({"source": "yara", "kind": "yara_update", "rules": n,
+         "known_good_files": len(files), "vendor_sha256": sha[:16],
+         "duration_s": round(time.time() - start)})
+    print(f"updated {OUT}: {n} rules, {len(files)} known-good files clean")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
