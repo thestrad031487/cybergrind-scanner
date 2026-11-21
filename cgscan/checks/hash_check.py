@@ -20,6 +20,7 @@ class HashCheck(Check):
     """Look a file's SHA-256 up on MalwareBazaar. A known sample => Malware.
     Skips cleanly (returns nothing) when no key is configured."""
     name = "hash"
+    network = True
 
     def __init__(self, timeout: int = 20):
         self.key = os.environ.get("CGSCAN_MB_KEY", "").strip()
