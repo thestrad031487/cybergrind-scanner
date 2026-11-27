@@ -10,6 +10,7 @@ from cgscan.checks.fuzzy_check import FuzzyCheck
 from cgscan.checks.allowlist_check import AllowlistCheck
 from cgscan.offline import (DEFAULT_MAX_MB, is_readonly_mount, to_windows_path,
                             walk_windows_volume)
+from cgscan import quarantine as qt
 
 # Exit codes. Gaps leave room for future verdicts (e.g. EWS) without renumbering.
 # 2 matches argparse's own usage-error code.
@@ -147,6 +148,12 @@ def _fatal(msg: str, target, as_json: bool, started: str) -> int:
 
 
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    # `cgscan.cli quarantine list|restore|remove ARCHIVE`. To scan a file or
+    # folder literally named "quarantine", pass it as ./quarantine.
+    if argv and argv[0] == "quarantine":
+        return qt.cli_main(argv[1:])
     ap = argparse.ArgumentParser(prog="cgscan", description="CyberGrind property-based scanner")
     ap.add_argument("target", type=Path, nargs="?", help="file or directory to scan")
     ap.add_argument("--files-from", metavar="FILE",
@@ -165,7 +172,17 @@ def main(argv=None):
                           "--windows, no limit otherwise; 0 = no limit)")
     win.add_argument("--allow-rw", action="store_true",
                      help="scan a --windows target even if it is mounted read-write")
+    q = ap.add_argument_group("quarantine")
+    q.add_argument("--quarantine", action="store_true",
+                   help="copy Malware files into an encrypted archive (nothing is deleted; "
+                        "use `quarantine remove` afterwards)")
+    q.add_argument("--quarantine-suspicious", action="store_true",
+                   help="also quarantine Suspicious files (implies --quarantine)")
+    q.add_argument("--quarantine-dir", type=Path, default=qt.DEFAULT_DIR,
+                   help="where archives go (default data/quarantine); must not be on the target")
     args = ap.parse_args(argv)
+    if args.quarantine_suspicious:
+        args.quarantine = True
     if (args.target is None) == (args.files_from is None):
         ap.error("give either a target or --files-from, not both")
     if args.windows and args.files_from is not None:
@@ -219,6 +236,17 @@ def main(argv=None):
         files = None
 
     load_env()
+    password = None
+    if args.quarantine:
+        # Ask before a long scan, not after it.
+        try:
+            scan_root = win_root if win_root is not None else (
+                args.target if args.target is not None and args.target.is_dir() else None)
+            qt.check_dest(args.quarantine_dir, scan_root)
+            qt._need_pyzipper()
+            password = qt.get_password(confirm=True)
+        except qt.QuarantineError as e:
+            return _fatal(str(e), label, args.json, started)
     try:
         checks = [AllowlistCheck(), YaraCheck(args.rules), HashCheck(), FuzzyCheck()]
     except Exception as e:
@@ -230,10 +258,27 @@ def main(argv=None):
         results = scan_path(args.target, checks)
     code = exit_code_for(results)
 
+    qrep = None
+    if args.quarantine:
+        min_v = Verdict.SUSPICIOUS if args.quarantine_suspicious else Verdict.MALWARE
+        try:
+            qrep = qt.quarantine(results, password, args.quarantine_dir, min_verdict=min_v,
+                                 mode=mode, win_root=win_root, drive=args.drive)
+        except (OSError, qt.QuarantineError) as e:
+            qrep = qt.QuarantineReport(failed=[{"path": None, "error": f"quarantine: {e}"}])
+        # The exit code still reports the verdict. A failed quarantine on a
+        # clean-looking run would otherwise read as success, so flag that.
+        if qrep.failed and code == EXIT_CLEAN:
+            code = EXIT_ERROR
+
     if args.json:
-        print(json.dumps(build_report(label, results, args.all, started, skipped,
-                                      mode=mode, win_root=win_root, drive=args.drive,
-                                      skipped_reasons=skipped_reasons), indent=2))
+        report = build_report(label, results, args.all, started, skipped,
+                              mode=mode, win_root=win_root, drive=args.drive,
+                              skipped_reasons=skipped_reasons)
+        if qrep is not None:
+            report["quarantine"] = qrep.to_dict()
+            report["exit_code"] = code
+        print(json.dumps(report, indent=2))
         return code
 
     def shown_path(r):
@@ -250,6 +295,19 @@ def main(argv=None):
     extra = f", {skipped} skipped" if skipped else ""
     if skipped_reasons:
         extra += " (" + ", ".join(f"{k} {v}" for k, v in sorted(skipped_reasons.items())) + ")"
+    if qrep is not None:
+        print()
+        for item in qrep.quarantined:
+            print(f"[QUARANTINED] {item.get('win_path') or item['path']}")
+        for item in qrep.not_actioned:
+            shown = (to_windows_path(win_root, Path(item['path']), args.drive)
+                     if win_root else item['path'])
+            print(f"[NOT ACTIONED] {shown} ({item['reason']})")
+        for item in qrep.failed:
+            print(f"[QUARANTINE FAILED] {item['path']}: {item['error']}", file=sys.stderr)
+        if qrep.archive:
+            print(f"Archive: {qrep.archive}\nOriginals are untouched. Review with "
+                  f"`quarantine list`, delete with `quarantine remove`.")
     print(f"\nScanned {len(results)} file(s), {len(flagged)} flagged{extra}. Exit {code}.")
     return code
 
