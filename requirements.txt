@@ -3,3 +3,6 @@ python-magic>=0.4
 requests>=2.31
 python-tlsh>=4.5
 pyzipper>=0.3
+regipy>=6.5
+defusedxml>=0.7
+LnkParse3>=1.6

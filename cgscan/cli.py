@@ -11,6 +11,7 @@ from cgscan.checks.allowlist_check import AllowlistCheck
 from cgscan.offline import (DEFAULT_MAX_MB, is_readonly_mount, to_windows_path,
                             walk_windows_volume)
 from cgscan import quarantine as qt
+from cgscan import autoruns as ar
 
 # Exit codes. Gaps leave room for future verdicts (e.g. EWS) without renumbering.
 # 2 matches argparse's own usage-error code.
@@ -172,6 +173,11 @@ def main(argv=None):
                           "--windows, no limit otherwise; 0 = no limit)")
     win.add_argument("--allow-rw", action="store_true",
                      help="scan a --windows target even if it is mounted read-write")
+    win.add_argument("--autoruns", action="store_true",
+                     help="also list what autostarts (Run keys, services, tasks, Startup "
+                          "folders) from the volume's hives and link each to its file's verdict")
+    win.add_argument("--autoruns-only", action="store_true",
+                     help="quick triage: list autoruns and scan only the files they launch")
     q = ap.add_argument_group("quarantine")
     q.add_argument("--quarantine", action="store_true",
                    help="copy Malware files into an encrypted archive (nothing is deleted; "
@@ -183,6 +189,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.quarantine_suspicious:
         args.quarantine = True
+    if args.autoruns_only:
+        args.autoruns = True
+    if args.autoruns and not args.windows:
+        ap.error("--autoruns needs --windows")
     if (args.target is None) == (args.files_from is None):
         ap.error("give either a target or --files-from, not both")
     if args.windows and args.files_from is not None:
@@ -191,6 +201,7 @@ def main(argv=None):
     label = args.target if args.target is not None else f"files-from:{args.files_from}"
     skipped = 0
     skipped_reasons: dict = {}
+    autoruns = None
     mode = "files"
     win_root = None
     max_mb = args.max_size if args.max_size is not None else (DEFAULT_MAX_MB if args.windows else 0)
@@ -208,8 +219,17 @@ def main(argv=None):
         except OSError as e:
             return _fatal(f"cannot inspect {args.target}: {e}", label, args.json, started)
         win_root = args.target.resolve()
-        walk = walk_windows_volume(win_root, max_mb * 1024 * 1024)
-        files, skipped, skipped_reasons = walk.files, walk.skipped, walk.skipped_reasons
+        if args.autoruns:
+            try:
+                ar.require()
+            except RuntimeError as e:
+                return _fatal(str(e), label, args.json, started)
+            autoruns = ar.collect(win_root, args.drive)
+        if args.autoruns_only:
+            files = autoruns.targets()
+        else:
+            walk = walk_windows_volume(win_root, max_mb * 1024 * 1024)
+            files, skipped, skipped_reasons = walk.files, walk.skipped, walk.skipped_reasons
         label = f"windows:{win_root}"
     elif args.files_from is not None:
         try:
@@ -271,6 +291,9 @@ def main(argv=None):
         if qrep.failed and code == EXIT_CLEAN:
             code = EXIT_ERROR
 
+    if autoruns is not None:
+        ar.link(autoruns, results, qrep.quarantined if qrep is not None else None)
+
     if args.json:
         report = build_report(label, results, args.all, started, skipped,
                               mode=mode, win_root=win_root, drive=args.drive,
@@ -278,6 +301,10 @@ def main(argv=None):
         if qrep is not None:
             report["quarantine"] = qrep.to_dict()
             report["exit_code"] = code
+        if autoruns is not None:
+            report["autoruns"] = autoruns.to_dict()
+            if args.autoruns_only:
+                report["mode"] = "offline-windows-autoruns"
         print(json.dumps(report, indent=2))
         return code
 
@@ -295,6 +322,8 @@ def main(argv=None):
     extra = f", {skipped} skipped" if skipped else ""
     if skipped_reasons:
         extra += " (" + ", ".join(f"{k} {v}" for k, v in sorted(skipped_reasons.items())) + ")"
+    if autoruns is not None:
+        _print_autoruns(autoruns)
     if qrep is not None:
         print()
         for item in qrep.quarantined:
@@ -310,6 +339,34 @@ def main(argv=None):
                   f"`quarantine list`, delete with `quarantine remove`.")
     print(f"\nScanned {len(results)} file(s), {len(flagged)} flagged{extra}. Exit {code}.")
     return code
+
+
+def _print_autoruns(rep) -> None:
+    d = rep.to_dict()
+    hives = ", ".join(f"{k} {v}" for k, v in d["hives"].items())
+    s = d["summary"]
+    print(f"\nAutoruns: {s['entries']} entries ({hives}); {s['noteworthy']} noteworthy, "
+          f"{s['linked_to_flagged']} launch a flagged file")
+    for e in rep.entries:
+        if not e.noteworthy:
+            continue
+        tag = (e.verdict or "note").upper() if e.verdict not in (None, "Clean") else "NOTE"
+        who = f" [{e.user}]" if e.user else ""
+        print(f"  [{tag}] {e.location}{who}  {e.name}")
+        if e.command:
+            print(f"      cmd: {e.command[:200]}")
+        for t in e.targets:
+            state = "" if t.exists else " (missing)"
+            print(f"      -> {t.win_path}{state}" + (f"  [{t.role}]" if t.role != "image" else ""))
+        if e.quarantine_ids:
+            print(f"      quarantine item(s): {', '.join(e.quarantine_ids)}")
+        print(f"      flags: {', '.join(e.flags) or '-'}")
+    if rep.defender_exclusions:
+        print(f"  Defender exclusions ({len(rep.defender_exclusions)}):")
+        for x in rep.defender_exclusions:
+            print(f"      {x['type']}: {x['value']}  ({x['source']})")
+    for err in rep.errors:
+        print(f"  [AUTORUNS ERROR] {err}", file=sys.stderr)
 
 
 if __name__ == "__main__":
