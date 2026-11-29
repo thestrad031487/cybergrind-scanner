@@ -5,6 +5,6 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/cgscan-sweep /home/thestrad/actions-runner/_work /home/thestrad/actions-runner-aistack/_work /home/thestrad/actions-runner-shelter/_work
+ExecStart=/usr/local/sbin/cgscan-sweep /home/YOUR_USER/actions-runner/_work
 Nice=10
 IOSchedulingClass=idle

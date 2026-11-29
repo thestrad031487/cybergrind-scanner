@@ -501,6 +501,10 @@ def restore(archive: Path, password: bytes, *, to: Path | None = None,
             else:
                 dest = current_path(item, manifest, root)
             try:
+                vol = root if root is not None else (
+                    Path(manifest["scan_root"]) if manifest.get("scan_root") else None)
+                if to is None and vol is not None and not _inside(vol, dest):
+                    raise QuarantineError("destination resolves outside the volume (junction?)")
                 if (dest.exists() or dest.is_symlink()) and not force:
                     raise QuarantineError("destination exists (use --force)")
                 dest.parent.mkdir(parents=True, exist_ok=True)

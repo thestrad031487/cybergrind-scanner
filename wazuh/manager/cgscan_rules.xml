@@ -10,7 +10,7 @@
 
   <rule id="100600" level="3">
     <if_sid>550,554</if_sid>
-    <field name="file" type="pcre2">^(/tmp|/var/tmp|/dev/shm|/home/thestrad/Downloads)/</field>
+    <field name="file" type="pcre2">^(/tmp|/var/tmp|/dev/shm|/home/YOUR_USER/Downloads)/</field>
     <description>cgscan: file changed in watched folder, scan requested: $(file)</description>
     <group>syscheck,cgscan_trigger,</group>
   </rule>

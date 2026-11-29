@@ -15,8 +15,9 @@ file lands in /tmp
   -> manager rules 100610-100615 alert on exit_code
 ```
 
-First deployed on thestrad-ubuntu-server (agent 005) with the manager in
-wazuh-docker on TheStrad-HPZ230, Wazuh 4.14.3 on both.
+First deployed on an Ubuntu Server agent with the manager in
+wazuh-docker on a separate host, Wazuh 4.14.3 on both. Replace `YOUR_USER` in the
+agent snippet, rules, `cgscan-ar` and `cgscan-sweep.service` with your own paths.
 
 ## Files
 

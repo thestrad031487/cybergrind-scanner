@@ -1,31 +1,126 @@
 # cybergrind-scanner
 
-A property-based malware scanner. Each check contributes *properties* to a file;
-properties collapse to a verdict by priority (Malware > Suspicious > PUP > Clean).
+A malware scanner and offline Windows cleaner that runs on Linux. Point it at a folder, or at the disk of a Windows machine mounted from a Linux boot, and it tells you what looks bad, what starts it automatically, and can remove both with a backup of everything it touches.
 
-Design notes: the property/verdict model is modeled on a commercial on-demand
-scanner's architecture, rebuilt from scratch with open-source components
-(YARA, and hash-reputation lookups). No third-party code or signatures are reused.
+I started it after taking apart Sophos Scan & Clean (HitmanPro underneath) to see how a "second opinion" scanner decides what's malware. The design copies its core idea: every check adds evidence about a file, and a fixed priority turns that evidence into one verdict. Everything else here is my own.
 
-## Usage
-    python -m cgscan.cli /path/to/scan --rules rules/
+This is a personal project. I use it on my own machines, family machines and test VMs. It works on real Windows 11 disks, but read the safety notes before you point it at something you care about.
 
-## Checks
-- `yara`: matches YARA rules in `rules/`; rule `meta: weight = malware|suspicious|pup`
+## What it does
 
-## Allowlist (NSRL known-good)
-`AllowlistCheck` loads a Bloom filter of known-good SHA-256 hashes (`data/nsrl.bloom`,
-gitignored). A hit emits a CLEAN property that downgrades Suspicious/PUP findings but
-never hides a confirmed Malware hash. Build it with `scripts/build_nsrl_bloom.py` from
-NIST's modern-minimal RDS (very large; run on a host with disk + bandwidth, not the
-analysis sandbox). Absent the file, the check is skipped cleanly.
+- Scans files with four checks: SHA-256 allowlists (NSRL and your own, as Bloom filters), YARA rules, a MalwareBazaar hash lookup, and TLSH fuzzy matching against known-bad samples.
+- Scans an offline Windows volume (`--windows`): refuses read-write mounts, skips pagefile/hiberfil and System Volume Information, never follows junctions, reports `C:\` paths.
+- Quarantines flagged files into an AES-256 encrypted zip before anything is deleted, and can restore them.
+- Reads what starts automatically from the offline registry hives, scheduled tasks and Startup folders (`--autoruns`), and links each entry to the verdict of the file it launches.
+- Removes that persistence offline (`remediate`): Run keys, scheduled tasks, services, Winlogon changes and Defender exclusions that cover flagged files. Every hive is backed up first and `remediate undo` puts it back byte for byte.
+- Writes one HTML report per cleanup, with a plain-language summary at the top for whoever owns the machine.
 
-### Building a known-good bloom
-Full NSRL is large (see `docs/nsrl_build.md`). For a quick local allowlist, build
-from your own trusted binaries:
+## Safety notes
 
-    find /usr/bin /usr/sbin /bin -type f | xargs sha256sum > sys.txt
-    python scripts/build_bloom_from_hashes.py sys.txt data/known_good.bloom
-    export CGSCAN_NSRL_BLOOM="$PWD/data/known_good.bloom"
+- The tool never edits a registry hive where it lies. It copies the hive out, replays its transaction logs if Windows didn't close it cleanly, edits the copy with hivex, re-reads the result with a second parser (regipy), backs up the original, and only then writes it back in place.
+- It refuses to write to an NTFS volume that Windows marked dirty. ntfs3 refuses those read-write mounts on its own; ntfs-3g mounts them anyway, which is why the tool checks the flag itself.
+- It refuses hibernated volumes (Fast Startup). Windows would resume from memory and undo the changes.
+- It only acts on autoruns whose target file was rated Malware (Suspicious is opt-in). It never touches registry hives, shell history, the Windows Search index or System32 when quarantining, because a match inside those is almost always a string, not a dropped binary.
+- An allowlist hit can lower a weak verdict to Clean but can never hide Malware. NSRL includes offensive tools and even the EICAR test file.
+- Take a disk image first if the data matters. Backups and undo cover what this tool changes, not a failing disk.
 
-Point the scanner at any bloom via `CGSCAN_NSRL_BLOOM`, or drop it at `data/nsrl.bloom`.
+## Install
+
+Linux, Python 3.12 or newer (tested on 3.12, 3.13 and 3.14).
+
+```sh
+git clone https://github.com/thestrad031487/cybergrind-scanner
+cd cybergrind-scanner
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest -q
+```
+
+`python-magic` needs libmagic (`libmagic1` on Debian/Ubuntu, `file` on Arch).
+
+Offline remediation also needs hivex's Python bindings, which only come from distro packages and are built for that distro's Python. On Debian or Ubuntu:
+
+```sh
+sudo apt install python3-hivex
+python3 -m venv --system-site-packages .venv
+```
+
+Everything else works without hivex, and `remediate --dry-run` doesn't need it.
+
+## Configuration
+
+Settings come from environment variables or a `.env` file in the repo folder (gitignored). Nothing secret belongs anywhere else.
+
+| Variable | What it does |
+|---|---|
+| `CGSCAN_MB_KEY` | Your own MalwareBazaar API key ([abuse.ch](https://bazaar.abuse.ch/)). Without it the hash lookup is skipped. Only SHA-256 hashes are sent, never files. |
+| `CGSCAN_ALLOW_BLOOMS` | `:`-separated list of allowlist `.bloom` files. Default: every `data/*.bloom`. |
+| `CGSCAN_YARA_COMPILED` | A compiled rule set (`.yarc`) to use instead of `rules/*.yar`. |
+| `CGSCAN_QUARANTINE_PASS` | Archive password. If unset you're prompted on the terminal, which is the better option on a shared machine. |
+
+Data that isn't in this repo, on purpose:
+
+- The NSRL allowlist. Build it yourself from NIST's RDS with `docs/nsrl_build.md` (about 1.5 GB, a 6 GB RAM container and an hour of CPU).
+- Third-party YARA rules. `rules/demo.yar` ships an EICAR rule for testing. For real use, download [YARA Forge](https://github.com/YARAHQ/yara-forge) into `rules/vendor/` and compile it with `scripts/build_yara.py`. Those rules keep their own licenses, which is why they aren't redistributed here.
+
+## Scanning
+
+```sh
+.venv/bin/python -m cgscan.cli /path/to/file-or-folder
+.venv/bin/python -m cgscan.cli /path --json
+find /srv -newer /tmp/marker -type f | .venv/bin/python -m cgscan.cli --files-from -
+```
+
+Exit codes: 0 clean, 10 PUP, 20 suspicious, 30 malware, 2 error. A scan where every file looked clean but a check failed returns 2, because "clean" wasn't actually verified.
+
+## Cleaning an offline Windows disk
+
+Boot the machine from a Linux USB, or attach its disk to a Linux box or VM. Use a case folder per machine; it ends up holding the scan records, the encrypted backups and the report.
+
+1. Mount Windows read-only and look first.
+
+   ```sh
+   sudo mount -t ntfs3 -o ro /dev/sdX3 /mnt/win
+   .venv/bin/python -m cgscan.cli /mnt/win --windows --autoruns --case ~/cases/laptop1
+   ```
+
+   `--autoruns-only` instead of `--autoruns` scans just the files that start automatically: seconds instead of the 20+ minutes a full Windows 11 disk takes.
+
+2. Remount read-write. If ntfs3 refuses because the volume is dirty, boot Windows, let it check the disk (`chkdsk C: /f`, or one restart), shut down fully and try again. Don't force it.
+
+   ```sh
+   sudo umount /mnt/win && sudo mount -t ntfs3 /dev/sdX3 /mnt/win
+   ```
+
+3. Quarantine, remove the persistence, then delete the files, in that order. Remediation needs the files still in place to link them to their startup entries.
+
+   ```sh
+   .venv/bin/python -m cgscan.cli /mnt/win --windows --allow-rw --autoruns-only --quarantine --case ~/cases/laptop1
+   .venv/bin/python -m cgscan.cli remediate /mnt/win --dry-run
+   .venv/bin/python -m cgscan.cli remediate /mnt/win --case ~/cases/laptop1
+   .venv/bin/python -m cgscan.cli quarantine remove ~/cases/laptop1/quarantine/cgq-*.zip
+   ```
+
+   Each destructive step shows its plan and asks you to type a confirmation word.
+
+4. Build the report and boot Windows.
+
+   ```sh
+   .venv/bin/python -m cgscan.cli report ~/cases/laptop1
+   ```
+
+If Windows doesn't come up right, mount the disk again and run `remediate undo ~/cases/laptop1/remediation/cgr-*.zip`. It refuses if Windows has changed the hives since, unless you pass `--force`.
+
+## Limits
+
+- No code-signing check yet, so unsigned-but-legitimate software only gets cleared by an allowlist. NSRL RDS 2026.03 covered about 44% of the files on a September 2026 Windows 11 build.
+- AppInit_DLLs and BootExecute changes are reported but left for a person. WMI subscriptions, COM hijacks and browser extensions aren't covered.
+- Files over 200 MB are skipped in `--windows` mode by default (`--max-size`).
+- Scans use one core.
+- It's an offline cleaner. It does nothing for a running system beyond scanning files.
+
+See `docs/threat-model.md` for what the tool trusts and what it doesn't.
+
+## License
+
+Apache-2.0. See `LICENSE` and `NOTICE`. Third-party YARA rules and NIST's NSRL data are not part of this repository and keep their own terms.

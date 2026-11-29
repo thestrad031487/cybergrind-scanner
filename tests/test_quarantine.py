@@ -228,3 +228,16 @@ def _fake_tty_open(real_open):
             return io.StringIO()
         return real_open(path, *a, **k)
     return fake
+
+
+def test_restore_refuses_junction_escape(vol, tmp_path):
+    exe = vol / "Users/logan/Downloads/invoice.pdf.exe"
+    archive = Path(qt.quarantine([flagged(exe)], PW, tmp_path / "q", win_root=vol).archive)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    exe.unlink()
+    exe.parent.rmdir()
+    exe.parent.symlink_to(outside)
+    restored, failed = qt.restore(archive, PW)
+    assert not restored and "outside the volume" in failed[0]["error"]
+    assert not (outside / "invoice.pdf.exe").exists()

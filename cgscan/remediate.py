@@ -529,6 +529,13 @@ def undo(archive: Path, password: bytes, root: Path | None = None, force: bool =
     with qt.open_archive(archive, password, formats=(FORMAT,)) as (z, m):
         root = Path(root or m["root"])
         check_volume(root, skip_volume_check)
+        real_root = Path(os.path.realpath(root))
+        for rel in [h["rel"] for h in m["hives"].values()] + \
+                   [lg["rel"] for h in m["hives"].values() for lg in h["logs"]] + \
+                   [f["rel"] for f in m["files"]]:
+            real = Path(os.path.realpath(root / rel))
+            if real != real_root and real_root not in real.parents:
+                raise RemediationError(f"{rel} resolves outside the volume (junction?); not restoring")
         for label, h in m["hives"].items():
             dest = root / h["rel"]
             if not force and _sha256(dest) != h["sha256_after"]:

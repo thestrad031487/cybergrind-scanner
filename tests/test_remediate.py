@@ -180,3 +180,23 @@ def test_real_round_trip(tmp_path, monkeypatch):
     assert _tree_hashes(vol) == before, "undo must restore every byte"
     with pytest.raises(rm.RemediationError, match="changed since remediation"):
         rm.undo(Path(res.archive), b"correct horse battery")
+
+
+def test_undo_refuses_junction_escape(tmp_path, monkeypatch):
+    import json
+    from cgscan import quarantine as qt
+    root = tmp_path / "vol"
+    (root / "Users").mkdir(parents=True)
+    outside = tmp_path / "host"
+    outside.mkdir()
+    (root / "Users" / "logan").symlink_to(outside)
+    (outside / "NTUSER.DAT").write_bytes(b"host file")
+    archive = tmp_path / "cgr.zip"
+    manifest = {"format": rm.FORMAT, "root": str(root), "files": [],
+                "hives": {"NTUSER:logan": {"rel": "Users/logan/NTUSER.DAT", "entry": "files/0001.bin",
+                                           "sha256_before": "x", "sha256_after": "y", "logs": []}}}
+    with qt._open_zip_w(archive, b"correct horse battery") as z:
+        z.writestr("manifest.json", json.dumps(manifest))
+    with pytest.raises(rm.RemediationError, match="outside the volume"):
+        rm.undo(archive, b"correct horse battery", force=True)
+    assert (outside / "NTUSER.DAT").read_bytes() == b"host file"
