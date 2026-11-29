@@ -9,7 +9,7 @@ from cgscan.checks.hash_check import HashCheck
 from cgscan.checks.fuzzy_check import FuzzyCheck
 from cgscan.checks.allowlist_check import AllowlistCheck
 from cgscan.offline import (DEFAULT_MAX_MB, is_readonly_mount, to_windows_path,
-                            walk_windows_volume)
+                            volume_state, walk_windows_volume)
 from cgscan import quarantine as qt
 from cgscan import autoruns as ar
 
@@ -205,6 +205,7 @@ def main(argv=None):
     skipped = 0
     skipped_reasons: dict = {}
     autoruns = None
+    volume = None
     mode = "files"
     win_root = None
     max_mb = args.max_size if args.max_size is not None else (DEFAULT_MAX_MB if args.windows else 0)
@@ -222,6 +223,11 @@ def main(argv=None):
         except OSError as e:
             return _fatal(f"cannot inspect {args.target}: {e}", label, args.json, started)
         win_root = args.target.resolve()
+        volume = volume_state(win_root)
+        if volume.get("dirty"):
+            print("warning: this NTFS volume is marked dirty (Windows didn't shut down cleanly). "
+                  "Recent writes may be missing; don't remediate or delete until Windows has run "
+                  "chkdsk.", file=sys.stderr)
         if args.autoruns:
             try:
                 ar.require()
@@ -304,6 +310,8 @@ def main(argv=None):
         if qrep is not None:
             report["quarantine"] = qrep.to_dict()
             report["exit_code"] = code
+        if volume is not None:
+            report["volume"] = volume
         if autoruns is not None:
             report["autoruns"] = autoruns.to_dict()
             if args.autoruns_only:

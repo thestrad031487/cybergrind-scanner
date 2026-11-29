@@ -180,9 +180,14 @@ def plan(rep, *, include_suspicious: bool = False, exclusions: str = "linked") -
 
 # --- pre-flight ----------------------------------------------------------------
 
-def check_volume(root: Path) -> None:
+def check_volume(root: Path, skip_volume_check: bool = False) -> None:
     if os.statvfs(root).f_flag & os.ST_RDONLY:
         raise RemediationError(f"{root} is mounted read-only; remount read-write to remediate")
+    from cgscan.offline import VolumeError, require_clean_volume
+    try:
+        require_clean_volume(root, skip_volume_check)
+    except VolumeError as e:
+        raise RemediationError(str(e))
     from cgscan.autoruns import ci_path
     hib = ci_path(root, "hiberfil.sys")
     if hib is not None and hib.is_file() and hib.stat().st_size >= 4:
@@ -413,9 +418,9 @@ class Result:
 
 
 def apply(root: Path, rep, actions: list[Action], password: bytes,
-          archive_dir: Path = DEFAULT_DIR) -> Result:
+          archive_dir: Path = DEFAULT_DIR, skip_volume_check: bool = False) -> Result:
     root = Path(root)
-    check_volume(root)
+    check_volume(root, skip_volume_check)
     require_hivex()
     qt.check_dest(archive_dir, root)
     reg = [a for a in actions if a.hive and a.kind in ("delete_value", "set_value", "delete_task")]
@@ -517,12 +522,13 @@ def _install(root: Path, edits: dict, files: list, hives_meta: dict, archive: Pa
             a.status = "not_found"
 
 
-def undo(archive: Path, password: bytes, root: Path | None = None, force: bool = False) -> list[dict]:
+def undo(archive: Path, password: bytes, root: Path | None = None, force: bool = False,
+         skip_volume_check: bool = False) -> list[dict]:
     """Put back every hive, log and file the archive holds."""
     done = []
     with qt.open_archive(archive, password, formats=(FORMAT,)) as (z, m):
         root = Path(root or m["root"])
-        check_volume(root)
+        check_volume(root, skip_volume_check)
         for label, h in m["hives"].items():
             dest = root / h["rel"]
             if not force and _sha256(dest) != h["sha256_after"]:
@@ -586,6 +592,8 @@ def cli_main(argv: list[str]) -> int:
         ap.add_argument("--root", type=Path, help="where the volume is mounted now")
         ap.add_argument("--force", action="store_true", help="restore even if hives changed since")
         ap.add_argument("--yes", action="store_true")
+        ap.add_argument("--skip-volume-check", action="store_true",
+                        help="don't refuse when the NTFS dirty flag can't be read")
         args = ap.parse_args(argv[1:])
         load_env()
         try:
@@ -607,7 +615,7 @@ def cli_main(argv: list[str]) -> int:
                 if ans != "undo":
                     print("aborted", file=sys.stderr)
                     return 1
-            for d in undo(args.archive, pw, args.root, args.force):
+            for d in undo(args.archive, pw, args.root, args.force, args.skip_volume_check):
                 print(f"  {d}")
             return 0
         except (qt.QuarantineError, RemediationError, OSError) as e:
@@ -626,6 +634,8 @@ def cli_main(argv: list[str]) -> int:
     ap.add_argument("--dry-run", action="store_true", help="show the plan; works on a read-only mount")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--skip-volume-check", action="store_true",
+                    help="don't refuse when the NTFS dirty flag can't be read (you checked it yourself)")
     args = ap.parse_args(argv)
     load_env()
     try:
@@ -633,7 +643,7 @@ def cli_main(argv: list[str]) -> int:
             raise RemediationError(f"not a directory: {args.root}")
         ar.require()
         if not args.dry_run:
-            check_volume(args.root)
+            check_volume(args.root, args.skip_volume_check)
             require_hivex()
             qt.check_dest(args.archive_dir, args.root)
         root = args.root.resolve()
@@ -661,7 +671,7 @@ def cli_main(argv: list[str]) -> int:
             if ans != "remediate":
                 print("aborted", file=sys.stderr)
                 return 1
-        res = apply(root, rep, actions, pw, args.archive_dir)
+        res = apply(root, rep, actions, pw, args.archive_dir, args.skip_volume_check)
         print()
         _print_plan(res.actions)
         print(f"\nBackup: {res.archive}\nUndo with: python -m cgscan.cli remediate undo {res.archive}")

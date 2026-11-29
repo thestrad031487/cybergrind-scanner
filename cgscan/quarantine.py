@@ -420,7 +420,7 @@ class Planned:
 
 
 def plan_remove(archive: Path, password: bytes, *, root: Path | None = None,
-                ids: list[str] | None = None) -> list[Planned]:
+                ids: list[str] | None = None, skip_volume_check: bool = False) -> list[Planned]:
     """Check every item before anything is deleted:
     archived copy verifies, original still exists, is a regular file with the
     same SHA-256, sits on a writable filesystem, and isn't protected."""
@@ -429,6 +429,13 @@ def plan_remove(archive: Path, password: bytes, *, root: Path | None = None,
     with open_archive(archive, password) as (z, manifest):
         scan_root = root if root is not None else (
             Path(manifest["scan_root"]) if manifest.get("scan_root") else None)
+        if scan_root is not None and not (os.statvfs(scan_root).f_flag & os.ST_RDONLY):
+            # Deleting from a Windows volume: only if NTFS says it's clean.
+            from cgscan.offline import VolumeError, require_clean_volume
+            try:
+                require_clean_volume(scan_root, skip_volume_check)
+            except VolumeError as e:
+                raise QuarantineError(str(e))
         for item in _pick(manifest, ids):
             p = current_path(item, manifest, root)
             out.append(Planned(item, p, _remove_problem(z, item, p, scan_root,
@@ -550,6 +557,8 @@ def cli_main(argv: list[str]) -> int:
     p_rest.add_argument("--force", action="store_true", help="overwrite an existing destination")
     p_rm.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     p_rm.add_argument("--dry-run", action="store_true", help="check everything, delete nothing")
+    p_rm.add_argument("--skip-volume-check", action="store_true",
+                      help="don't refuse when the NTFS dirty flag can't be read")
     args = ap.parse_args(argv)
 
     load_env()
@@ -609,7 +618,8 @@ def confirm_on_tty(prompt: str, tty: str = "/dev/tty") -> str | None:
 
 def _cli_remove(args, password: bytes) -> int:
     import sys
-    plan = plan_remove(args.archive, password, root=args.root, ids=args.ids)
+    plan = plan_remove(args.archive, password, root=args.root, ids=args.ids,
+                       skip_volume_check=args.skip_volume_check)
     ok = [p for p in plan if p.problem is None]
     for p in plan:
         shown = p.item.get("win_path") or p.path
