@@ -123,6 +123,10 @@ class Entry:
     detail: dict = field(default_factory=dict)
     verdict: str | None = None     # worst scan verdict among its targets
     quarantine_ids: list[str] = field(default_factory=list)
+    # Where it lives, for remediation: {"hive": "SOFTWARE" | "SYSTEM" |
+    # "NTUSER:<user>", "key": path inside the hive, "value": value name}
+    # for registry entries; {"file": path on the volume} for tasks/startup.
+    source: dict = field(default_factory=dict)
 
     @property
     def noteworthy(self) -> bool:
@@ -146,6 +150,7 @@ class Entry:
                          "exists": t.exists, "role": t.role} for t in self.targets],
             "flags": list(self.flags), "verdict": self.verdict,
             "quarantine_ids": list(self.quarantine_ids), **({"detail": self.detail} if self.detail else {}),
+            "source": dict(self.source),
         }
 
 
@@ -154,6 +159,7 @@ class AutorunsReport:
     entries: list[Entry] = field(default_factory=list)
     defender_exclusions: list[dict] = field(default_factory=list)
     hives: dict[str, str] = field(default_factory=dict)   # name -> clean | replayed | dirty_no_logs | ...
+    hive_files: dict[str, str] = field(default_factory=dict)  # name -> path on the volume
     errors: list[str] = field(default_factory=list)
 
     def targets(self) -> list[Path]:
@@ -468,9 +474,10 @@ class Collector:
         self._task_sd: dict[str, bool] = {}
 
     def add(self, category, location, name, command, env, *, user=None, detail=None,
-            extra_flags=(), dll: str | None = None):
+            extra_flags=(), dll: str | None = None, source: dict | None = None):
         cmd = _as_str(command)
-        e = Entry(category, location, name, cmd, user=user, detail=detail or {})
+        e = Entry(category, location, name, cmd, user=user, detail=detail or {},
+                  source=source or {})
         e.flags.extend(extra_flags)
         if cmd.strip():
             targets, flags = command_targets(cmd, env, self.drive)
@@ -506,7 +513,7 @@ class Collector:
         return rf"{d}\Windows\System32\{name}"
 
     # HKLM\SOFTWARE and HKU\<user>
-    def run_keys(self, hive, prefix: str, base: str, env, user=None):
+    def run_keys(self, hive, prefix: str, base: str, env, user=None, label="SOFTWARE"):
         for sub in RUN_SUBPATHS:
             k = _key(hive, base + sub)
             if k is None:
@@ -517,12 +524,14 @@ class Collector:
                 if not cmd.strip():
                     continue
                 self.add("run_key", loc, name or "(default)", cmd, env, user=user,
-                         detail={"key_modified": _filetime(k)})
+                         detail={"key_modified": _filetime(k)},
+                         source={"hive": label, "key": base + sub, "value": name or ""})
             if sub.endswith("RunOnceEx"):
                 for sk in _subkeys(k):
                     for name, val in _values(sk):
                         self.add("run_key", f"{loc}\\{sk.name}", name or "(default)", val, env,
-                                 user=user)
+                                 user=user, source={"hive": label, "key": f"{base}{sub}\\{sk.name}",
+                                                    "value": name or ""})
 
     def software(self, hive):
         env = base_env(self.drive)
@@ -535,7 +544,9 @@ class Collector:
                     continue
                 default = v.lower() in WINLOGON_DEFAULTS.get(name.lower(), set())
                 self.add("winlogon", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                         name, v.rstrip(","), env, extra_flags=() if default else ["nondefault_winlogon"])
+                         name, v.rstrip(","), env, extra_flags=() if default else ["nondefault_winlogon"],
+                         source={"hive": "SOFTWARE", "value": name,
+                                 "key": r"Microsoft\Windows NT\CurrentVersion\Winlogon"})
         notify = _key(hive, r"Microsoft\Windows NT\CurrentVersion\Winlogon\Notify")
         for sk in _subkeys(notify) if notify is not None else []:
             dll = _as_str(_value(sk, "DllName"))
@@ -548,7 +559,9 @@ class Collector:
                 dbg = _as_str(_value(sk, "Debugger"))
                 if dbg.strip():
                     self.add("ifeo", f"HKLM\\SOFTWARE\\{base}...\\Image File Execution Options\\{sk.name}",
-                             "Debugger", dbg, env, extra_flags=["ifeo_debugger"])
+                             "Debugger", dbg, env, extra_flags=["ifeo_debugger"],
+                             source={"hive": "SOFTWARE", "value": "Debugger",
+                                     "key": base + r"Microsoft\Windows NT\CurrentVersion\Image File Execution Options" + "\\" + sk.name})
             win = _key(hive, base + r"Microsoft\Windows NT\CurrentVersion\Windows")
             if win is not None:
                 dlls = _as_str(_value(win, "AppInit_DLLs")).strip()
@@ -570,7 +583,8 @@ class Collector:
                     if name:
                         self.rep.defender_exclusions.append(
                             {"type": kind.lower(), "value": name, "source": src,
-                             "key_modified": _filetime(k)})
+                             "key_modified": _filetime(k), "hive": "SOFTWARE",
+                             "key": f"{base}\\{kind}"})
 
     def system(self, hive):
         env = base_env(self.drive)
@@ -599,6 +613,7 @@ class Collector:
             dll = _as_str(_value(params, "ServiceDll")) if params is not None else ""
             self.add("driver" if is_driver else "service", rf"HKLM\SYSTEM\{cs}\Services\{sk.name}",
                      sk.name, image, env, dll=dll or None,
+                     source={"hive": "SYSTEM", "key": f"{cs}\\Services\\{sk.name}", "value": "Start"},
                      detail={"start": {0: "boot", 1: "system", 2: "auto"}[start],
                              "type": stype, "display_name": _as_str(_value(sk, "DisplayName")) or None,
                              "account": _as_str(_value(sk, "ObjectName")) or None,
@@ -607,20 +622,24 @@ class Collector:
     def ntuser(self, hive, user: str):
         env = user_env(user, self.drive)
         prefix = f"HKU\\{user}\\Software"
-        self.run_keys(hive, prefix, "Software\\", env, user=user)
+        self.run_keys(hive, prefix, "Software\\", env, user=user, label=f"NTUSER:{user}")
         w = _key(hive, r"Software\Microsoft\Windows NT\CurrentVersion\Windows")
         if w is not None:
             for name in ("Load", "Run"):
                 v = _as_str(_value(w, name)).strip()
                 if v:
                     self.add("run_key", prefix + r"\Microsoft\Windows NT\CurrentVersion\Windows",
-                             name, v, env, user=user)
+                             name, v, env, user=user,
+                             source={"hive": f"NTUSER:{user}", "value": name,
+                                     "key": r"Software\Microsoft\Windows NT\CurrentVersion\Windows"})
         wl = _key(hive, r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon")
         if wl is not None:
             v = _as_str(_value(wl, "Shell")).strip()
             if v:
                 self.add("winlogon", prefix + r"\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                         "Shell", v, env, user=user, extra_flags=["user_shell_override"])
+                         "Shell", v, env, user=user, extra_flags=["user_shell_override"],
+                         source={"hive": f"NTUSER:{user}", "value": "Shell",
+                                 "key": r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon"})
 
     def tasks(self, software_hive=None):
         from defusedxml import ElementTree as ET
@@ -646,7 +665,7 @@ class Collector:
                     except Exception as e:
                         self.rep.errors.append(f"task {rel}: {type(e).__name__}: {e}")
                         continue
-                    self._task(root, rel, env)
+                    self._task(root, rel, env, p)
         # Tasks the scheduler knows about whose XML is gone: a known hiding
         # trick. Only meaningful when the Tasks folder itself is there.
         if tree is not None and tdir is not None:
@@ -654,9 +673,9 @@ class Collector:
                 if rel.lower() not in on_disk:
                     flags = ["task_registry_only"] + ([] if has_sd else ["task_sd_missing"])
                     self.rep.entries.append(Entry("task", f"Task:{rel}", rel.rsplit("\\", 1)[-1],
-                                                  "", flags=flags))
+                                                  "", flags=flags, source={"task": rel, "file": None}))
 
-    def _task(self, root, rel: str, env):
+    def _task(self, root, rel: str, env, xml_path: Path | None = None):
         ns = TASK_NS if root.tag.startswith(TASK_NS) else ""
 
         def find(el, path):
@@ -695,7 +714,8 @@ class Collector:
                 quoted = f'"{cmd}"' if " " in cmd and not cmd.startswith('"') else cmd
                 e = self.add("task", f"Task:{rel}", rel.rsplit("\\", 1)[-1],
                              (quoted + " " + args).strip(), env, detail=dict(detail),
-                             extra_flags=flags)
+                             extra_flags=flags,
+                             source={"task": rel, "file": str(xml_path) if xml_path else None})
                 # A "Microsoft" task that launches something from a user folder
                 # is dressing up as part of Windows.
                 if (rel.lower().startswith("\\microsoft\\") and e.targets
@@ -705,7 +725,8 @@ class Collector:
             elif tag == "ComHandler":
                 clsid = text(act, "ClassId")
                 self.add("task", f"Task:{rel}", rel.rsplit("\\", 1)[-1], "", env,
-                         detail={**detail, "com_clsid": clsid}, extra_flags=flags + ["com_handler"])
+                         detail={**detail, "com_clsid": clsid}, extra_flags=flags + ["com_handler"],
+                         source={"task": rel, "file": str(xml_path) if xml_path else None})
 
     def startup_folders(self, users: list[str]):
         folders = [(None, ("ProgramData", "Microsoft", "Windows", "Start Menu", "Programs", "StartUp"))]
@@ -726,12 +747,13 @@ class Collector:
                     cmd = (f'"{target}" {args}'.strip() if target else "")
                     e = self.add("startup", win_dir, p.name, cmd, env, user=user,
                                  detail={"lnk": win_file},
-                                 extra_flags=[] if target else ["lnk_unparsed"])
+                                 extra_flags=[] if target else ["lnk_unparsed"],
+                                 source={"file": str(p)})
                     self._target(e, win_file, "lnk")
                 else:
                     flags = ["script_in_startup"] if p.suffix.lower() in SCRIPT_EXTS else []
                     self.add("startup", win_dir, p.name, f'"{win_file}"', env, user=user,
-                             extra_flags=flags)
+                             extra_flags=flags, source={"file": str(p)})
 
 
 def _task_tree(key, prefix: str, depth: int = 0):
@@ -784,8 +806,12 @@ def collect(root: Path, drive: str = "C:") -> AutorunsReport:
     c = Collector(root, drive)
     with Hives() as hv:
         cfg = ("Windows", "System32", "config")
-        sw = hv.open("SOFTWARE", ci_path(root, *cfg, "SOFTWARE"))
-        sy = hv.open("SYSTEM", ci_path(root, *cfg, "SYSTEM"))
+        sw_path, sy_path = ci_path(root, *cfg, "SOFTWARE"), ci_path(root, *cfg, "SYSTEM")
+        sw = hv.open("SOFTWARE", sw_path)
+        sy = hv.open("SYSTEM", sy_path)
+        for label, hp in (("SOFTWARE", sw_path), ("SYSTEM", sy_path)):
+            if hp is not None:
+                c.rep.hive_files[label] = str(hp)
         for label, fn, hive in (("SOFTWARE", c.software, sw), ("SYSTEM", c.system, sy)):
             if hive is not None:
                 try:
@@ -794,6 +820,7 @@ def collect(root: Path, drive: str = "C:") -> AutorunsReport:
                     c.rep.errors.append(f"{label}: {type(e).__name__}: {e}")
         users = users_with_hives(root)
         for user, path in users:
+            c.rep.hive_files[f"NTUSER:{user}"] = str(path)
             hive = hv.open(f"NTUSER:{user}", path)
             if hive is not None:
                 try:

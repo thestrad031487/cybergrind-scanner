@@ -318,9 +318,10 @@ class open_archive:
     """Context manager: (zipfile, manifest). Raises QuarantineError on a bad
     password or a non-cgscan archive."""
 
-    def __init__(self, path: Path, password: bytes):
+    def __init__(self, path: Path, password: bytes, formats: tuple[str, ...] = (FORMAT,)):
         self.path = Path(path)
         self.password = password
+        self.formats = formats
 
     def __enter__(self):
         _need_pyzipper()
@@ -337,7 +338,7 @@ class open_archive:
         except KeyError:
             self.z.close()
             raise QuarantineError("not a cgscan quarantine archive (no manifest)")
-        if manifest.get("format") != FORMAT:
+        if manifest.get("format") not in self.formats:
             self.z.close()
             raise QuarantineError(f"unknown archive format {manifest.get('format')!r}")
         return self.z, manifest

@@ -155,6 +155,9 @@ def main(argv=None):
     # folder literally named "quarantine", pass it as ./quarantine.
     if argv and argv[0] == "quarantine":
         return qt.cli_main(argv[1:])
+    if argv and argv[0] == "remediate":
+        from cgscan import remediate
+        return remediate.cli_main(argv[1:])
     ap = argparse.ArgumentParser(prog="cgscan", description="CyberGrind property-based scanner")
     ap.add_argument("target", type=Path, nargs="?", help="file or directory to scan")
     ap.add_argument("--files-from", metavar="FILE",
