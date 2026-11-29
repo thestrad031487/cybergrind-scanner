@@ -580,6 +580,19 @@ def _print_plan(actions: list[Action]) -> None:
         print(f"        why:  {a.reason}")
 
 
+def _save_case_record(case: Path, started: str, root: Path, rep, actions, res) -> None:
+    from cgscan.offline import volume_state
+    case.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rec = {"kind": "remediation", "started": started, "finished": _now(), "root": str(root),
+           "archive": res.archive if res else None, "completed": res is not None,
+           "volume": volume_state(root), "hives": dict(rep.hives), "system": dict(rep.system),
+           "actions": [a.to_dict() for a in actions]}
+    out = case / f"remediate-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(rec, f, indent=2)
+
+
 def cli_main(argv: list[str]) -> int:
     import argparse
     import sys
@@ -631,12 +644,17 @@ def cli_main(argv: list[str]) -> int:
     ap.add_argument("--exclusions", choices=("linked", "all", "none"), default="linked",
                     help="Defender exclusions to remove: those covering a flagged file (default), all, none")
     ap.add_argument("--archive-dir", type=Path, default=DEFAULT_DIR)
+    ap.add_argument("--case", type=Path, metavar="DIR",
+                    help="case folder: backups go to DIR/remediation and a JSON record is saved")
     ap.add_argument("--dry-run", action="store_true", help="show the plan; works on a read-only mount")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--skip-volume-check", action="store_true",
                     help="don't refuse when the NTFS dirty flag can't be read (you checked it yourself)")
     args = ap.parse_args(argv)
+    if args.case is not None and args.archive_dir == DEFAULT_DIR:
+        args.archive_dir = args.case / "remediation"
+    started = _now()
     load_env()
     try:
         if not args.root.is_dir():
@@ -671,7 +689,12 @@ def cli_main(argv: list[str]) -> int:
             if ans != "remediate":
                 print("aborted", file=sys.stderr)
                 return 1
-        res = apply(root, rep, actions, pw, args.archive_dir, args.skip_volume_check)
+        try:
+            res = apply(root, rep, actions, pw, args.archive_dir, args.skip_volume_check)
+        finally:
+            if args.case is not None:
+                _save_case_record(args.case, started, root, rep, actions,
+                                  locals().get("res"))
         print()
         _print_plan(res.actions)
         print(f"\nBackup: {res.archive}\nUndo with: python -m cgscan.cli remediate undo {res.archive}")

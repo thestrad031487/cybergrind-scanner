@@ -160,6 +160,7 @@ class AutorunsReport:
     defender_exclusions: list[dict] = field(default_factory=list)
     hives: dict[str, str] = field(default_factory=dict)   # name -> clean | replayed | dirty_no_logs | ...
     hive_files: dict[str, str] = field(default_factory=dict)  # name -> path on the volume
+    system: dict = field(default_factory=dict)   # computer name, Windows edition/build
     errors: list[str] = field(default_factory=list)
 
     def targets(self) -> list[Path]:
@@ -176,6 +177,7 @@ class AutorunsReport:
         noteworthy = [e for e in self.entries if e.noteworthy]
         return {
             "hives": dict(self.hives),
+            "system": dict(self.system),
             "summary": {"entries": len(self.entries), "noteworthy": len(noteworthy),
                         "linked_to_flagged": sum(1 for e in self.entries
                                                  if e.verdict not in (None, "Clean")),
@@ -535,6 +537,24 @@ class Collector:
 
     def software(self, hive):
         env = base_env(self.drive)
+        cv = _key(hive, r"Microsoft\Windows NT\CurrentVersion")
+        if cv is not None:
+            info = {n: _value(cv, n) for n in ("ProductName", "DisplayVersion", "CurrentBuild",
+                                               "UBR", "EditionID", "InstallDate", "RegisteredOwner")}
+            build = str(info.get("CurrentBuild") or "")
+            name = _as_str(info.get("ProductName"))
+            # Windows 11 still says "Windows 10" in ProductName; the build tells.
+            if build.isdigit() and int(build) >= 22000:
+                name = name.replace("Windows 10", "Windows 11")
+            inst = info.get("InstallDate")
+            self.rep.system.update({
+                "windows": name or None, "version": _as_str(info.get("DisplayVersion")) or None,
+                "build": f"{build}.{info['UBR']}" if build and isinstance(info.get("UBR"), int) else build or None,
+                "edition": _as_str(info.get("EditionID")) or None,
+                "registered_owner": _as_str(info.get("RegisteredOwner")) or None,
+                "installed": datetime.fromtimestamp(inst, timezone.utc).isoformat(timespec="seconds")
+                             if isinstance(inst, int) and inst > 0 else None,
+            })
         self.run_keys(hive, "HKLM\\SOFTWARE", "", env)
         wl = _key(hive, r"Microsoft\Windows NT\CurrentVersion\Winlogon")
         if wl is not None:
@@ -591,6 +611,9 @@ class Collector:
         sel = _key(hive, "Select")
         cur = _value(sel, "Current") if sel is not None else None
         cs = f"ControlSet{int(cur):03d}" if isinstance(cur, int) else "ControlSet001"
+        cn = _key(hive, cs + r"\Control\ComputerName\ComputerName")
+        if cn is not None and _value(cn, "ComputerName"):
+            self.rep.system["computer_name"] = _as_str(_value(cn, "ComputerName"))
         sm = _key(hive, cs + r"\Control\Session Manager")
         if sm is not None:
             be = _value(sm, "BootExecute")

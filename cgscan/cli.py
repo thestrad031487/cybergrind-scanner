@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, json, sys
+import argparse, json, os, sys
 from datetime import datetime, timezone
 from pathlib import Path
 from cgscan.core import ScanResult, Verdict
@@ -158,6 +158,9 @@ def main(argv=None):
     if argv and argv[0] == "remediate":
         from cgscan import remediate
         return remediate.cli_main(argv[1:])
+    if argv and argv[0] == "report":
+        from cgscan import report
+        return report.cli_main(argv[1:])
     ap = argparse.ArgumentParser(prog="cgscan", description="CyberGrind property-based scanner")
     ap.add_argument("target", type=Path, nargs="?", help="file or directory to scan")
     ap.add_argument("--files-from", metavar="FILE",
@@ -165,6 +168,9 @@ def main(argv=None):
     ap.add_argument("--rules", type=Path, default=Path(__file__).parent.parent / "rules")
     ap.add_argument("--json", action="store_true", help="print a JSON report to stdout")
     ap.add_argument("--all", action="store_true", help="include clean files in JSON output")
+    ap.add_argument("--case", type=Path, metavar="DIR",
+                    help="case folder for this machine: saves the JSON report there and puts "
+                         "quarantine archives in DIR/quarantine (see `report`)")
     win = ap.add_argument_group("offline Windows volume")
     win.add_argument("--windows", action="store_true",
                      help="target is the root of a mounted Windows volume: must be "
@@ -192,6 +198,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.quarantine_suspicious:
         args.quarantine = True
+    if args.case is not None and args.quarantine_dir == qt.DEFAULT_DIR:
+        args.quarantine_dir = args.case / "quarantine"
     if args.autoruns_only:
         args.autoruns = True
     if args.autoruns and not args.windows:
@@ -265,6 +273,13 @@ def main(argv=None):
         files = None
 
     load_env()
+    if args.case is not None:
+        try:
+            qt.check_dest(args.case, win_root if win_root is not None else (
+                args.target if args.target is not None and args.target.is_dir() else None))
+            args.case.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except (qt.QuarantineError, OSError) as e:
+            return _fatal(f"case folder: {e}", label, args.json, started)
     password = None
     if args.quarantine:
         # Ask before a long scan, not after it.
@@ -303,7 +318,7 @@ def main(argv=None):
     if autoruns is not None:
         ar.link(autoruns, results, qrep.quarantined if qrep is not None else None)
 
-    if args.json:
+    if args.json or args.case is not None:
         report = build_report(label, results, args.all, started, skipped,
                               mode=mode, win_root=win_root, drive=args.drive,
                               skipped_reasons=skipped_reasons)
@@ -316,8 +331,16 @@ def main(argv=None):
             report["autoruns"] = autoruns.to_dict()
             if args.autoruns_only:
                 report["mode"] = "offline-windows-autoruns"
-        print(json.dumps(report, indent=2))
-        return code
+        if args.case is not None:
+            out = args.case / f"scan-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(report, f, indent=2)
+            if not args.json:
+                print(f"Case report saved: {out}", file=sys.stderr)
+        if args.json:
+            print(json.dumps(report, indent=2))
+            return code
 
     def shown_path(r):
         return to_windows_path(win_root, r.path, args.drive) if win_root else r.path
