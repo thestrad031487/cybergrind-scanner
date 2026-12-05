@@ -267,8 +267,9 @@ def render(s: dict, *, generated: str | None = None, case_name: str = "") -> str
     add(f"<title>Cleanup report: {_e(title)}</title><style>{CSS}</style></head><body><main>")
     add(f"<h1>Cleanup report: {_e(title)}</h1>")
     win = " ".join(x for x in (sysi.get("windows"), sysi.get("version")) if x)
-    add(f"<p class=\"sub\">{_e(win)}{' · build ' + _e(sysi['build']) if sysi.get('build') else ''}"
-        f" · report generated {_e(gen)}</p>")
+    sub = [x for x in (_e(win), "build " + _e(sysi["build"]) if sysi.get("build") else "") if x]
+    sub.append("report generated " + _e(gen))
+    add(f"<p class=\"sub\">{' · '.join(sub)}</p>")
 
     malware = sum(1 for f in s["findings"] if f["verdict"] == "Malware")
     removed = sum(1 for f in s["findings"] if f["status"].startswith("removed"))

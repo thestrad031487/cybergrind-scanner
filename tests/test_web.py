@@ -75,7 +75,7 @@ def test_security_headers(server):
     assert "default-src 'none'" in r.getheader("Content-Security-Policy")
     assert r.getheader("X-Frame-Options") == "DENY"
     assert r.getheader("Cache-Control") == "no-store"
-    assert r.getheader("Referrer-Policy") == "no-referrer"
+    assert r.getheader("Referrer-Policy") == "same-origin", "no-referrer makes browsers send Origin: null"
 
 
 def test_case_list_and_report(server):
@@ -107,8 +107,8 @@ def test_files_view(server):
     assert r.status == 200 and "removed" in body
 
 
-def test_no_write_methods(server):
+def test_other_write_methods_refused(server):
     httpd, _ = server
-    for m in ("POST", "PUT", "DELETE", "PATCH"):
+    for m in ("PUT", "DELETE", "PATCH"):
         r, _ = req(httpd, "/case/laptop1", method=m, body=b"x")
         assert r.status == 405, m

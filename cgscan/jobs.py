@@ -38,6 +38,12 @@ REPO = Path(__file__).resolve().parent.parent
 SECRET_ENV = ("CGSCAN_QUARANTINE_PASS",)
 WRITES = {"remediate", "quarantine_remove", "remediate_undo"}
 
+# Jobs a Runner in this process still owns (running or being finalised).
+# list_jobs must never call these orphaned: their child may already have
+# exited while the runner thread is still writing the final record.
+_ACTIVE: set[str] = set()
+_ACTIVE_LOCK = threading.Lock()
+
 
 class JobError(Exception):
     pass
@@ -209,7 +215,7 @@ class Runner:
         for k in (secrets_env or {}):
             if k not in SECRET_ENV:
                 raise JobError(f"unexpected secret {k}")
-        job = Job(id=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3),
+        job = Job(id=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(3),
                   kind=kind, case=str(case), argv=list(argv),
                   volume=os.path.realpath(volume) if volume else None)
         jd = jobs_dir(case)
@@ -230,6 +236,8 @@ class Runner:
             self._save(job)
             raise JobError(job.error)
         job.pid, job.state, job.started = proc.pid, "running", _now()
+        with _ACTIVE_LOCK:
+            _ACTIVE.add(job.id)
         with self._lock:
             self._procs[job.id] = proc
             self._jobs[job.id] = job
@@ -248,6 +256,8 @@ class Runner:
         self._release(job, fh)
         with self._lock:
             self._procs.pop(job.id, None)
+        with _ACTIVE_LOCK:
+            _ACTIVE.discard(job.id)
 
     def _save(self, job: Job) -> None:
         _write_private(jobs_dir(Path(job.case)) / f"{job.id}.json", json.dumps(job.record(), indent=2))
@@ -289,12 +299,18 @@ def list_jobs(case: Path) -> list[dict]:
     serve process that died are reported as orphaned (and fixed on disk)."""
     out = []
     jd = jobs_dir(case)
+    # Snapshot first, read second. A job that leaves _ACTIVE before this line
+    # has already saved its final record; one that joins after it has a live
+    # pid. Checking membership after reading the file would race with a job
+    # finishing in between and overwrite its final record with "orphaned".
+    with _ACTIVE_LOCK:
+        active = set(_ACTIVE)
     for p in sorted(jd.glob("*.json"), reverse=True) if jd.is_dir() else []:
         try:
             rec = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
-        if rec.get("state") == "running" and not _pid_alive(rec.get("pid")):
+        if rec.get("state") == "running" and rec.get("id") not in active and not _pid_alive(rec.get("pid")):
             rec["state"] = "orphaned"
             rec["error"] = "serve stopped while this job was running; check its log"
             try:
