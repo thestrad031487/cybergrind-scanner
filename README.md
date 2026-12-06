@@ -111,6 +111,16 @@ Boot the machine from a Linux USB, or attach its disk to a Linux box or VM. Use 
 
 If Windows doesn't come up right, mount the disk again and run `remediate undo ~/cases/laptop1/remediation/cgr-*.zip`. It refuses if Windows has changed the hives since, unless you pass `--force`.
 
+A dry run with `--case` also saves the plan under `CASE/plans/` and prints its fingerprint. Pass that to `remediate --expect-plan SHA256` and the real run refuses to touch anything unless the plan it works out on the disk matches the one you reviewed.
+
+## Local web UI
+
+```sh
+.venv/bin/python -m cgscan.cli serve --case-root ~/cases
+```
+
+It prints a one-time link to a page on 127.0.0.1 (nothing else can reach it; use `ssh -L 8742:127.0.0.1:8742 host` from another machine). From there you can start a case, scan, check and apply the remediation plan, delete the quarantined originals, undo a remediation and save the report. Each button runs the same CLI command in the background, so every check above still applies. The UI doesn't mount disks or ask for root: mount the volume yourself, and start `serve` with sudo only if a write step says it can't tell whether the volume is clean. `--skip-volume-check`, `undo --force` and `--exclusions` are CLI-only on purpose.
+
 ## Limits
 
 - No code-signing check yet, so unsigned-but-legitimate software only gets cleared by an allowlist. NSRL RDS 2026.03 covered about 44% of the files on a September 2026 Windows 11 build.

@@ -2,9 +2,24 @@
 
 `cgscan.cli serve --case-root ~/cases` serves the case folders under one
 root: a list of cases, each case's report, its plain-text records and logs,
-and buttons that start scans and reports. Every action runs the real CLI as
-a background job (see jobs.py). Remediation and deletion are not in the UI
-yet.
+and forms that start scans, reports, remediation, quarantine removal and
+undo. Every action runs the real CLI as a background job (see jobs.py), so
+the CLI's own checks always apply on top of the ones here.
+
+Write actions follow the same rules as the command line, plus:
+
+* Remediation is two steps. A dry run saves the plan in the case; the page
+  shows it with its fingerprint, and Apply posts that fingerprint back. The
+  server only accepts it if it is still the case's newest plan and no
+  remediation ran after it, and the CLI then refuses (--expect-plan) unless
+  the plan it works out on the volume right now is identical.
+* Each write needs its word typed (remediate / delete / undo) and the
+  archive password, which goes only to the child process.
+* Preconditions (mounted read-write, NTFS clean, not hibernated, no other
+  job on the volume) are shown and the button is disabled with the reason;
+  the server checks them again and the CLI checks them a third time.
+* --skip-volume-check, undo --force, --exclusions and quarantine --id stay
+  CLI-only.
 
 Locked down on purpose, because a browser is a hostile neighbour:
 
@@ -52,6 +67,9 @@ MAX_FORM = 64 * 1024
 CASE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 LOCK_DIR = ".cgscan-locks"
 MIN_PASS = 12
+PLAN_NAME = re.compile(r"^plan-[0-9]{8}T[0-9]{12}Z\.json$")
+ARCHIVE_NAME = re.compile(r"^cg[qr]-[A-Za-z0-9._-]{1,120}\.zip$")
+WORDS = {"remediate": "remediate", "quarantine_remove": "delete", "remediate_undo": "undo"}
 
 
 def _e(v) -> str:
@@ -184,6 +202,78 @@ def last_volume(case: Path) -> str | None:
     return None
 
 
+# --- cleanup state (plans, archives, write preconditions) ------------------------
+
+def _plain_files(d: Path, pattern: str, name_re) -> list[Path]:
+    if not d.is_dir() or d.is_symlink():
+        return []
+    return sorted(p for p in d.glob(pattern)
+                  if name_re.match(p.name) and p.is_file() and not p.is_symlink())
+
+
+def latest_plan(case: Path) -> dict | None:
+    """The newest saved remediation plan, with a 'stale' reason if a
+    remediation ran after it."""
+    plans = _plain_files(case / "plans", "plan-*.json", PLAN_NAME)
+    if not plans:
+        return None
+    p = plans[-1]
+    try:
+        rec = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    if rec.get("kind") != "remediation-plan" or not isinstance(rec.get("actions"), list):
+        return None
+    rec["_name"] = p.name
+    rec["stale"] = None
+    newer = [r for r in case.glob("remediate-*.json")
+             if r.is_file() and not r.is_symlink() and r.stat().st_mtime >= p.stat().st_mtime]
+    if newer:
+        rec["stale"] = "A remediation ran after this plan was made. Check again before applying anything."
+    return rec
+
+
+def archives(case: Path, sub: str) -> list[dict]:
+    out = []
+    for p in _plain_files(case / sub, "*.zip", ARCHIVE_NAME):
+        events = []
+        log = p.with_name(p.name + ".log.jsonl")
+        if log.is_file() and not log.is_symlink():
+            for line in log.read_text(errors="replace").splitlines():
+                try:
+                    events.append(json.loads(line).get("action"))
+                except (ValueError, AttributeError):
+                    pass
+        out.append({"name": p.name, "size": p.stat().st_size, "events": [e for e in events if e]})
+    return out
+
+
+def write_blockers(m: dict | None, busy: str | None = None) -> list[str]:
+    """Why a write job can't run on this mount right now ([] = it can).
+    The CLI checks all of this again; this is so the page can say why."""
+    if m is None:
+        return ["That volume isn't mounted any more. Mount it again at the same place and reload."]
+    out = []
+    if not m["rw"]:
+        out.append("It's mounted read-only. Unmount it and mount it read-write (ntfs3, without force).")
+    if m["dirty"] is True:
+        out.append("NTFS says the volume is dirty. Boot Windows, restart once so autochk runs, shut "
+                   "down fully, then mount it again.")
+    elif m["dirty"] is None:
+        out.append("Can't tell whether the volume is clean. Mount it read-write with ntfs3, or restart "
+                   "serve with sudo so the device can be read.")
+    from cgscan.remediate import hibernated
+    try:
+        if hibernated(Path(m["path"])):
+            out.append("Windows is hibernated on this volume (Fast Startup). Boot it and shut down "
+                       "fully (shutdown /s /t 0).")
+    except OSError as e:
+        out.append(f"Can't read hiberfil.sys to rule out hibernation ({e.strerror or e}).")
+    if busy:
+        out.append(f"Job {busy} is using this volume. Wait for it to finish.")
+    return out
+
+
 # --- pages ----------------------------------------------------------------------
 
 STYLE = """
@@ -208,6 +298,7 @@ form label{display:block;margin:6px 0}input[type=text],input[type=password],sele
 border:1px solid #b9c0cc;border-radius:6px;min-width:260px}button{font:inherit;padding:6px 14px;border-radius:6px;
 border:1px solid #1d2330;background:#1d2330;color:#fff;cursor:pointer}.row{display:flex;gap:12px;flex-wrap:wrap}
 .card h2{font-size:15px;margin:0 0 6px;border:0;padding:0}
+.card form{margin:8px 0 14px}button[disabled]{opacity:.45;cursor:not-allowed}ul.bad{margin:6px 0}
 """
 
 
@@ -296,7 +387,121 @@ def jobs_table(case: Path) -> str:
             + "".join(rows) + "</table>")
 
 
-def report_page(case: Path, csrf: str, mounts: list[dict]) -> str:
+def _action_rows(actions: list[dict]) -> str:
+    rows = []
+    for a in actions:
+        what = {"delete_value": "Delete value", "set_value": f"Set to {a.get('data')!r}",
+                "delete_task": f"Delete task {a.get('task')}", "delete_file": "Delete file",
+                "manual": "Leave for a human"}.get(a.get("kind"), a.get("kind"))
+        parts = []
+        if a.get("hive") and a.get("key"):
+            parts.append(f"{a['hive']}\\{a['key']}" + (f" :: {a['value']}" if a.get("value") else ""))
+        if a.get("file"):
+            parts.append(f"file: {a['file']}")
+        cls = " class=\"bad\"" if a.get("kind") == "manual" else ""
+        rows.append(f"<tr><td>{_e(a.get('id'))}</td><td{cls}>{_e(what)}</td>"
+                    f"<td class=\"mono\">{'<br>'.join(_e(x) for x in parts)}</td>"
+                    f"<td>{_e(a.get('reason'))}</td></tr>")
+    return ("<table><tr><th>#</th><th>Change</th><th>Where</th><th>Why</th></tr>"
+            + "".join(rows) + "</table>")
+
+
+def _blocked(reasons: list[str]) -> str:
+    return ("<ul class=\"bad\">" + "".join(f"<li>{_e(r)}</li>" for r in reasons) + "</ul>") if reasons else ""
+
+
+def _word(word: str) -> str:
+    return (f"<label>Type <b>{_e(word)}</b> to confirm <input type=\"text\" name=\"confirm\" "
+            "autocomplete=\"off\" spellcheck=\"false\"></label>")
+
+
+def _button(label: str, blockers: list[str]) -> str:
+    dis = " disabled" if blockers else ""
+    return f"<button type=\"submit\"{dis}>{_e(label)}</button>"
+
+
+def cleanup_card(case: Path, csrf: str, mounts: list[dict], busy_fn=lambda v: None) -> str:
+    """Plan / apply remediation, delete quarantined originals, undo."""
+    q = _q(case.name)
+    vol = last_volume(case)
+    out = ["<div class=\"card\"><h3>Clean up</h3>",
+           "<p class=\"mute\">The order that works: scan with quarantine, check and apply the "
+           "remediation plan, delete the quarantined originals, save the report. Each write step keeps an "
+           "encrypted copy of what it changes; the malware files themselves are only deleted in step 3, "
+           "and `quarantine restore` can bring them back.</p>"]
+
+    # 1. plan
+    out.append(f"<form method=\"post\" action=\"/case/{q}/plan\">{_csrf(csrf)}"
+               "<h3>1. Check what remediation would change</h3>"
+               f"{_volume_select(mounts, vol)}"
+               "<label><input type=\"checkbox\" name=\"include_suspicious\" value=\"1\"> Also act on "
+               "Suspicious files, not just Malware</label>"
+               "<p class=\"mute\">A dry run: works on a read-only mount and changes nothing.</p>"
+               f"{_button('Check the plan', [] if mounts else ['no volume'])}</form>")
+
+    # 2. apply
+    plan = latest_plan(case)
+    out.append("<h3>2. Apply the plan</h3>")
+    if plan is None:
+        out.append("<p class=\"mute\">No plan yet. Run step 1 first.</p>")
+    else:
+        todo = [a for a in plan["actions"] if a.get("kind") != "manual"]
+        susp = " (Malware and Suspicious)" if plan.get("include_suspicious") else ""
+        out.append(f"<p>Plan from {_e(plan.get('created'))} for <span class=\"mono\">{_e(plan.get('root'))}"
+                   f"</span>{_e(susp)}: {len(todo)} change(s)"
+                   f"{', plus ' + str(len(plan['actions']) - len(todo)) + ' to do by hand' if len(todo) < len(plan['actions']) else ''}."
+                   f"<br><span class=\"mute mono\">sha256:{_e(plan.get('fingerprint'))}</span></p>")
+        if plan["actions"]:
+            out.append(_action_rows(plan["actions"]))
+        if plan.get("stale"):
+            out.append(f"<p class=\"bad\">{_e(plan['stale'])}</p>")
+        elif not todo:
+            out.append("<p class=\"ok\">Nothing to apply.</p>")
+        else:
+            m = next((x for x in mounts if os.path.realpath(x["path"]) == os.path.realpath(plan.get("root") or "")),
+                     None)
+            blockers = write_blockers(m, busy_fn(m["path"]) if m else None)
+            out.append(f"<form method=\"post\" action=\"/case/{q}/remediate\">{_csrf(csrf)}"
+                       f"<input type=\"hidden\" name=\"fingerprint\" value=\"{_e(plan.get('fingerprint'))}\">"
+                       f"{_blocked(blockers)}{_word('remediate')}"
+                       "<div class=\"row\"><label>Backup archive password <input type=\"password\" "
+                       "name=\"password\" autocomplete=\"new-password\"></label><label>Again <input "
+                       "type=\"password\" name=\"password2\" autocomplete=\"new-password\"></label></div>"
+                       f"<p class=\"mute\">At least {MIN_PASS} characters. The original hives go into this "
+                       "archive before anything changes; undo needs the password. The scanner works the plan "
+                       "out again on the volume and refuses if it differs from the one above.</p>"
+                       f"{_button(f'Apply {len(todo)} change(s)', blockers)}</form>")
+
+    # 3 + 4: archives
+    usable = [m for m in mounts if not write_blockers(m, busy_fn(m["path"]))]
+    vol_blockers = [] if usable else ["No mounted Windows volume is ready for writing. "
+                                      "The volume list above shows each one's state."]
+    for step, sub, kind, label, intro in (
+            ("3. Delete the quarantined originals", "quarantine", "quarantine_remove", "Delete originals",
+             "Deletes each original only if it still matches the copy in the archive."),
+            ("Undo a remediation", "remediation", "remediate_undo", "Undo",
+             "Puts back the hives and files saved before a remediation. Refuses if Windows has run "
+             "since (the CLI's --force is the way past that).")):
+        arcs = archives(case, sub)
+        out.append(f"<h3>{_e(step)}</h3>")
+        if not arcs:
+            out.append(f"<p class=\"mute\">No {_e(sub)} archives in this case.</p>")
+            continue
+        out.append(f"<p class=\"mute\">{_e(intro)}</p>{_blocked(vol_blockers)}")
+        for a in arcs:
+            hist = ", ".join(a["events"][-3:]) or "no log"
+            out.append(f"<form method=\"post\" action=\"/case/{q}/{'qremove' if sub == 'quarantine' else 'undo'}\">"
+                       f"{_csrf(csrf)}<input type=\"hidden\" name=\"archive\" value=\"{_e(a['name'])}\">"
+                       f"<p class=\"mono\">{_e(a['name'])} <span class=\"mute\">({a['size']:,} bytes; "
+                       f"log: {_e(hist)})</span></p>{_volume_select(usable or mounts, vol)}"
+                       f"{_word(WORDS[kind])}<label>Archive password <input type=\"password\" "
+                       "name=\"password\" autocomplete=\"current-password\"></label>"
+                       f"{_button(label, vol_blockers)}</form>")
+    out.append("</div>")
+    return "".join(out)
+
+
+def report_page(case: Path, csrf: str, mounts: list[dict], busy_fn=lambda v: None) -> str:
     html = rp.render(rp.summarise(rp.load_case(case)), case_name=case.name)
     q = _q(case.name)
     nav = (f"<p class=\"sub\"><a href=\"/\">All cases</a> · <a href=\"/case/{q}/files\">Records and logs</a></p>"
@@ -305,7 +510,8 @@ def report_page(case: Path, csrf: str, mounts: list[dict]) -> str:
            "<button type=\"submit\" style=\"font:inherit;padding:5px 12px\">Save report.html for this case"
            "</button></form></div>"
            + scan_form(f"/case/{q}/scan", csrf, mounts, last_volume(case), new=False)
-               .replace("form class=\"panel\"", "form class=\"card\""))
+               .replace("form class=\"panel\"", "form class=\"card\"")
+           + cleanup_card(case, csrf, mounts, busy_fn))
     html = html.replace("</style>", FORM_CSS + "</style>", 1)
     # The standalone report says no-referrer; on this page that would turn the
     # forms' Origin into "null". Nothing here links or loads off-site anyway.
@@ -358,8 +564,20 @@ def job_page(case: Path, job_id: str, csrf: str) -> str | None:
                   "<button class=\"plain\" type=\"submit\">Cancel</button></form>")
     state = rec.get("state")
     code = "" if rec.get("exit_code") is None else f", exit code {rec['exit_code']}"
-    hint = {30: "Malware found.", 20: "Suspicious files found.", 10: "Potentially unwanted files found.",
-            0: "Nothing flagged."}.get(rec.get("exit_code"), "")
+    code_ = rec.get("exit_code")
+    if rec.get("kind") == "scan":
+        hint = {30: "Malware found.", 20: "Suspicious files found.", 10: "Potentially unwanted files found.",
+                0: "Nothing flagged."}.get(code_, "")
+    elif code_ is None:
+        hint = ""
+    elif code_ == 0:
+        hint = {"remediate_plan": "Plan saved. Go back to the case to review it.",
+                "remediate": "Remediation applied. Next: delete the quarantined originals.",
+                "quarantine_remove": "Originals deleted.",
+                "remediate_undo": "Remediation undone."}.get(rec.get("kind"), "Finished.")
+    else:
+        hint = ("It stopped with an error; the log below says why. If a remediation stopped after its "
+                "backup was written, the log names the undo command to run.")
     body = (f"<p><a href=\"/case/{q}\">Back to case</a></p><h1>{_e(rec.get('kind'))} job</h1>"
             f"<div class=\"note\">State: <b>{_e(state)}</b>{_e(code)}. {_e(hint)}"
             f"{' This page refreshes every 2 seconds.' if running else ''}"
@@ -442,7 +660,8 @@ class Handler(BaseHTTPRequestHandler):
                 if case is None:
                     return self._deny(HTTPStatus.NOT_FOUND, "No such case.")
                 if len(parts) == 2:
-                    return self._send(HTTPStatus.OK, report_page(case, self.csrf, self.mounts_fn()))
+                    return self._send(HTTPStatus.OK, report_page(case, self.csrf, self.mounts_fn(),
+                                                                 self.runner.busy))
                 if parts[2:] == ["files"]:
                     return self._send(HTTPStatus.OK, files_page(case))
                 if parts[2] == "file" and len(parts) > 3:
@@ -499,6 +718,12 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[2:] == ["report"]:
                     job = self.runner.start(case, jb.build_report(case))
                     return self._redirect(f"/case/{_q(case.name)}/job/{_q(job.id)}")
+                if parts[2:] == ["plan"]:
+                    return self._plan(case, form)
+                if parts[2:] == ["remediate"]:
+                    return self._remediate(case, form)
+                if parts[2:] in (["qremove"], ["undo"]):
+                    return self._archive_job(case, form, parts[2])
                 if len(parts) == 5 and parts[2] == "job" and parts[4] == "cancel":
                     try:
                         self.runner.cancel(parts[3])
@@ -511,6 +736,73 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             sys.stderr.write(f"error handling POST {self.path}: {type(e).__name__}: {e}\n")
             return self._deny(HTTPStatus.INTERNAL_SERVER_ERROR, "Something went wrong; see the terminal.")
+
+    # Cleanup ------------------------------------------------------
+    def _start(self, case: Path, built, secret: dict | None = None):
+        job = self.runner.start(case, built, secrets_env=secret)
+        return self._redirect(f"/case/{_q(case.name)}/job/{_q(job.id)}")
+
+    def _ready_mount(self, path: str) -> dict:
+        """The mount at path, if a write job may run on it now; else JobError."""
+        m = find_mount(self.mounts_fn(), path)
+        blockers = write_blockers(m, self.runner.busy(Path(m["path"])) if m else None)
+        if blockers:
+            raise jb.JobError(" ".join(blockers))
+        return m
+
+    @staticmethod
+    def _confirmed(form: dict, kind: str) -> None:
+        word = WORDS[kind]
+        if form.get("confirm", "").strip().lower() != word:
+            raise jb.JobError(f"Type {word} in the confirmation box to go ahead.")
+
+    def _plan(self, case: Path, form: dict):
+        m = find_mount(self.mounts_fn(), form.get("volume", ""))
+        if m is None:
+            raise jb.JobError("Pick one of the mounted Windows volumes listed.")
+        return self._start(case, jb.build_remediate(case, Path(m["path"]), dry_run=True,
+                                                    include_suspicious=form.get("include_suspicious") == "1"))
+
+    def _remediate(self, case: Path, form: dict):
+        plan = latest_plan(case)
+        if plan is None:
+            raise jb.JobError("There's no plan to apply. Check the plan first.")
+        if not hmac.compare_digest(form.get("fingerprint", "").strip().lower(),
+                                   str(plan.get("fingerprint") or "")):
+            raise jb.JobError("That isn't the case's newest plan (another tab or a newer check?). "
+                              "Reload the case and review the plan again.")
+        if plan.get("stale"):
+            raise jb.JobError(plan["stale"])
+        if not any(a.get("kind") != "manual" for a in plan["actions"]):
+            raise jb.JobError("The plan has nothing to apply.")
+        self._confirmed(form, "remediate")
+        mounts = self.mounts_fn()
+        m = next((x for x in mounts if os.path.realpath(x["path"]) == os.path.realpath(plan.get("root") or "")),
+                 None)
+        m = self._ready_mount(m["path"] if m else "")
+        pw, pw2 = form.get("password", ""), form.get("password2", "")
+        if len(pw) < MIN_PASS:
+            raise jb.JobError(f"The backup password needs at least {MIN_PASS} characters.")
+        if pw != pw2:
+            raise jb.JobError("The two passwords don't match.")
+        built = jb.build_remediate(case, Path(m["path"]), dry_run=False,
+                                   include_suspicious=bool(plan.get("include_suspicious")),
+                                   expect_plan=plan["fingerprint"])
+        return self._start(case, built, {"CGSCAN_QUARANTINE_PASS": pw})
+
+    def _archive_job(self, case: Path, form: dict, what: str):
+        sub, kind = ("quarantine", "quarantine_remove") if what == "qremove" else ("remediation", "remediate_undo")
+        name = form.get("archive", "")
+        arc = next((case / sub / a["name"] for a in archives(case, sub) if a["name"] == name), None)
+        if arc is None:
+            raise jb.JobError(f"No such {sub} archive in this case.")
+        self._confirmed(form, kind)
+        m = self._ready_mount(form.get("volume", ""))
+        pw = form.get("password", "")
+        if not pw:
+            raise jb.JobError("Enter the archive's password.")
+        builder = jb.build_quarantine_remove if kind == "quarantine_remove" else jb.build_undo
+        return self._start(case, builder(case, arc, Path(m["path"])), {"CGSCAN_QUARANTINE_PASS": pw})
 
     def _scan_job(self, case: Path, form: dict):
         """Validate a scan form; returns (built job, secrets) or raises JobError."""

@@ -200,3 +200,71 @@ def test_undo_refuses_junction_escape(tmp_path, monkeypatch):
     with pytest.raises(rm.RemediationError, match="outside the volume"):
         rm.undo(archive, b"correct horse battery", force=True)
     assert (outside / "NTUSER.DAT").read_bytes() == b"host file"
+
+
+def test_plan_fingerprint():
+    a = rm.plan(vm107_like())
+    fp = rm.plan_fingerprint(a, include_suspicious=False, exclusions="linked")
+    assert len(fp) == 64 and fp == rm.plan_fingerprint(rm.plan(vm107_like()), include_suspicious=False,
+                                                        exclusions="linked"), "stable"
+    a[0].status, a[0].old = "verified", {"data": "x"}
+    assert rm.plan_fingerprint(a, include_suspicious=False, exclusions="linked") == fp, "results don't count"
+    assert rm.plan_fingerprint(a, include_suspicious=True, exclusions="linked") != fp
+    assert rm.plan_fingerprint(a, include_suspicious=False, exclusions="all") != fp
+    a[0].value = "Updater2"
+    assert rm.plan_fingerprint(a, include_suspicious=False, exclusions="linked") != fp
+    assert rm.plan_fingerprint(a[1:], include_suspicious=False, exclusions="linked") != fp
+
+
+@pytest.fixture
+def stub_collect(monkeypatch):
+    """remediate's CLI with the volume reading and scanning stubbed out."""
+    import cgscan.cli
+    monkeypatch.setattr(ar, "require", lambda: None)
+    monkeypatch.setattr(ar, "collect", lambda root, drive="C:": vm107_like())
+    monkeypatch.setattr(ar, "link", lambda rep, results: None)
+    monkeypatch.setattr(cgscan.cli, "scan_files", lambda *a, **k: [])
+    monkeypatch.delenv("CGSCAN_QUARANTINE_PASS", raising=False)
+
+
+def test_dry_run_saves_plan_and_expect_plan_refuses(tmp_path, stub_collect, capsys):
+    import json
+    vol, case = tmp_path / "vol", tmp_path / "case"
+    vol.mkdir()
+    assert rm.cli_main([str(vol), "--case", str(case), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    fp = rm.plan_fingerprint(rm.plan(vm107_like()), include_suspicious=False, exclusions="linked")
+    assert f"Plan fingerprint: sha256:{fp}" in out
+    (saved,) = (case / "plans").glob("plan-*.json")
+    assert saved.stat().st_mode & 0o777 == 0o600 and (case / "plans").stat().st_mode & 0o777 == 0o700
+    rec = json.loads(saved.read_text())
+    assert rec["kind"] == "remediation-plan" and rec["fingerprint"] == fp and rec["root"] == str(vol.resolve())
+    assert len(rec["actions"]) == 4 and not list(case.glob("remediate-*.json")), "plans aren't run records"
+    # Matching fingerprint on a dry run: fine. Different one: refused, and
+    # before any password prompt or volume write.
+    assert rm.cli_main([str(vol), "--dry-run", "--expect-plan", "sha256:" + fp]) == 0
+    assert rm.cli_main([str(vol), "--dry-run", "--expect-plan", "0" * 64]) == 2
+    assert "plan changed since it was reviewed" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        rm.cli_main([str(vol), "--dry-run", "--expect-plan", "nothex"])
+
+
+def test_apply_refuses_changed_plan_before_password(tmp_path, stub_collect, monkeypatch, capsys):
+    vol = tmp_path / "vol"
+    vol.mkdir()
+    monkeypatch.setattr(rm, "check_volume", lambda root, skip=False: None)
+    monkeypatch.setattr(rm, "require_hivex", lambda: None)
+    asked = []
+    monkeypatch.setattr(rm.qt, "get_password", lambda confirm: asked.append(1) or b"x" * 12)
+    monkeypatch.setattr(rm, "apply", lambda *a, **k: pytest.fail("must not apply"))
+    assert rm.cli_main([str(vol), "--archive-dir", str(tmp_path / "arch"), "--expect-plan", "1" * 64,
+                        "--yes"]) == 2
+    assert not asked and "plan changed" in capsys.readouterr().err
+
+
+def test_hibernated(tmp_path):
+    assert rm.hibernated(tmp_path) is False
+    (tmp_path / "HIBERFIL.SYS").write_bytes(b"\0\0\0\0" * 4)
+    assert rm.hibernated(tmp_path) is False, "zeroed after a full shutdown"
+    (tmp_path / "HIBERFIL.SYS").write_bytes(b"HIBR" + b"\0" * 12)
+    assert rm.hibernated(tmp_path) is True

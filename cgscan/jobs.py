@@ -138,13 +138,26 @@ def build_report(case: Path) -> tuple[str, list[str], None]:
     return "report", ["report", str(case)], None
 
 
-def build_remediate(case: Path, volume: Path, *, dry_run: bool,
-                    include_suspicious: bool = False) -> tuple[str, list[str], Path]:
+def _fingerprint(v: str | None) -> str:
+    v = (v or "").strip().lower()
+    if len(v) != 64 or any(c not in "0123456789abcdef" for c in v):
+        raise JobError("a plan fingerprint is 64 hex characters")
+    return v
+
+
+def build_remediate(case: Path, volume: Path, *, dry_run: bool, include_suspicious: bool = False,
+                    expect_plan: str | None = None) -> tuple[str, list[str], Path]:
+    """A dry run (saves the plan in the case), or applying a reviewed plan.
+    Applying always carries --expect-plan, so the CLI refuses if what it
+    would do now differs from what was reviewed."""
     vol = _abs_dir(volume, "volume")
     argv = ["remediate", str(vol), "--case", str(case)]
     if include_suspicious:
         argv.append("--include-suspicious")
-    argv.append("--dry-run" if dry_run else "--yes")
+    if dry_run:
+        argv.append("--dry-run")
+    else:
+        argv += ["--expect-plan", _fingerprint(expect_plan), "--yes"]
     return ("remediate_plan" if dry_run else "remediate"), argv, vol
 
 

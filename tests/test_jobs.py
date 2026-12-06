@@ -122,7 +122,12 @@ def test_builders(tmp_path):
     kind, argv, v = jobs.build_scan(case, vol, quarantine=True, drive="d:")
     assert kind == "scan" and argv[:2] == [str(vol), "--windows"] and "--drive" in argv and "D:" in argv
     assert jobs.build_remediate(case, vol, dry_run=True)[1][-1] == "--dry-run"
-    assert jobs.build_remediate(case, vol, dry_run=False)[:2][0] == "remediate"
+    fp = "ab" * 32
+    kind, argv, _ = jobs.build_remediate(case, vol, dry_run=False, expect_plan=fp.upper())
+    assert kind == "remediate" and argv[-3:] == ["--expect-plan", fp, "--yes"] and "--dry-run" not in argv
+    for bad in (None, "", "ab" * 31, "zz" * 32, fp + "; rm -rf /"):
+        with pytest.raises(jobs.JobError, match="fingerprint"):
+            jobs.build_remediate(case, vol, dry_run=False, expect_plan=bad)
     assert jobs.build_quarantine_remove(case, case / "quarantine" / "cgq-1.zip", vol)[1][-2:] == ["--root", str(vol)]
     for bad in (tmp_path / "elsewhere.zip", case / "remediation" / "cgr-1.zip"):
         with pytest.raises(jobs.JobError):

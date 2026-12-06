@@ -18,6 +18,9 @@ a Windows system's registry, so it is deliberately narrow and paranoid:
   copies are read back and hash-checked. `remediate undo` puts them back.
 * It refuses read-only mounts and hibernated (Fast Startup) volumes, and asks
   you to type "remediate" unless --yes.
+* Every plan has a fingerprint. --expect-plan makes the run refuse unless
+  the plan it works out now is exactly the one you reviewed (the web UI
+  always passes it). A dry run with --case saves the plan to CASE/plans/.
 
 What each finding turns into:
   Run/RunOnce/Windows Load/IFEO Debugger value .. value deleted
@@ -32,6 +35,7 @@ What each finding turns into:
 """
 from __future__ import annotations
 import hashlib
+import hmac
 import json
 import os
 import shutil
@@ -51,6 +55,7 @@ TASK_INDEXES = ("Plain", "Logon", "Boot", "Maintenance")
 WINLOGON_RESET = {"shell": "explorer.exe", "userinit": "C:\\Windows\\system32\\userinit.exe,"}
 REG_SZ, REG_DWORD = 1, 4
 HIBERNATED_MAGIC = (b"hibr", b"wake", b"rstr", b"HIBR", b"WAKE", b"RSTR")
+FINGERPRINT_FIELDS = ("id", "kind", "reason", "hive", "key", "value", "data", "file", "task")
 
 
 class RemediationError(Exception):
@@ -124,6 +129,16 @@ def _covers(exclusion: str, win_path: str) -> bool:
     return p == e or p.startswith(e + "\\")
 
 
+def plan_fingerprint(actions: list[Action], *, include_suspicious: bool, exclusions: str) -> str:
+    """sha256 over what the plan would do and why, in a stable form. Status
+    and before-values aren't part of it; ids are, so the UI and the CLI agree
+    on which change is which."""
+    body = {"format": FORMAT, "include_suspicious": bool(include_suspicious), "exclusions": exclusions,
+            "actions": [{k: getattr(a, k) for k in FINGERPRINT_FIELDS} for a in actions]}
+    blob = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
 def plan(rep, *, include_suspicious: bool = False, exclusions: str = "linked") -> list[Action]:
     """Turn a linked AutorunsReport into the list of changes to make."""
     wanted = {"Malware"} | ({"Suspicious"} if include_suspicious else set())
@@ -180,6 +195,19 @@ def plan(rep, *, include_suspicious: bool = False, exclusions: str = "linked") -
 
 # --- pre-flight ----------------------------------------------------------------
 
+def hibernated(root: Path) -> bool:
+    """True if hiberfil.sys holds a hibernation image Windows would resume from.
+    Lists the root fresh each time (no cached listing): the web UI asks this
+    from a long-running process while volumes get remounted."""
+    with os.scandir(root) as it:
+        hib = next((Path(e.path) for e in it if e.name.lower() == "hiberfil.sys"
+                    and e.is_file(follow_symlinks=False)), None)
+    if hib is None or hib.stat().st_size < 4:
+        return False
+    with open(hib, "rb") as f:
+        return f.read(4) in HIBERNATED_MAGIC
+
+
 def check_volume(root: Path, skip_volume_check: bool = False) -> None:
     if os.statvfs(root).f_flag & os.ST_RDONLY:
         raise RemediationError(f"{root} is mounted read-only; remount read-write to remediate")
@@ -188,13 +216,8 @@ def check_volume(root: Path, skip_volume_check: bool = False) -> None:
         require_clean_volume(root, skip_volume_check)
     except VolumeError as e:
         raise RemediationError(str(e))
-    from cgscan.autoruns import ci_path
-    hib = ci_path(root, "hiberfil.sys")
-    if hib is not None and hib.is_file() and hib.stat().st_size >= 4:
-        with open(hib, "rb") as f:
-            magic = f.read(4)
-        if magic in HIBERNATED_MAGIC:
-            raise RemediationError("volume is hibernated (Fast Startup or sleep-to-disk): Windows "
+    if hibernated(root):
+        raise RemediationError("volume is hibernated (Fast Startup or sleep-to-disk): Windows "
                                    "would resume from memory and overwrite any changes. Boot it "
                                    "and shut down fully (shutdown /s /t 0), or disable Fast Startup")
 
@@ -600,6 +623,35 @@ def _save_case_record(case: Path, started: str, root: Path, rep, actions, res) -
         json.dump(rec, f, indent=2)
 
 
+def _save_plan_record(case: Path, root: Path, drive: str, rep, actions, fingerprint: str, *,
+                      include_suspicious: bool, exclusions: str) -> Path:
+    """A dry run's plan, for the web UI to show and later apply by fingerprint.
+    Kept in CASE/plans/, apart from the remediate-*.json records of real runs."""
+    from cgscan.offline import volume_state
+    d = case / "plans"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rec = {"kind": "remediation-plan", "created": _now(), "root": str(root), "drive": drive,
+           "include_suspicious": bool(include_suspicious), "exclusions": exclusions,
+           "fingerprint": fingerprint, "volume": volume_state(root), "hibernated": hibernated(root),
+           "hives": dict(rep.hives), "system": dict(rep.system),
+           "actions": [a.to_dict() for a in actions]}
+    out = d / f"plan-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.json"
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(rec, f, indent=2)
+    return out
+
+
+def _fingerprint_arg(v: str) -> str:
+    v = v.strip().lower()
+    if v.startswith("sha256:"):
+        v = v[7:]
+    if len(v) != 64 or any(c not in "0123456789abcdef" for c in v):
+        import argparse
+        raise argparse.ArgumentTypeError("expected a 64-character sha256 plan fingerprint")
+    return v
+
+
 def cli_main(argv: list[str]) -> int:
     import argparse
     import sys
@@ -654,6 +706,8 @@ def cli_main(argv: list[str]) -> int:
     ap.add_argument("--case", type=Path, metavar="DIR",
                     help="case folder: backups go to DIR/remediation and a JSON record is saved")
     ap.add_argument("--dry-run", action="store_true", help="show the plan; works on a read-only mount")
+    ap.add_argument("--expect-plan", type=_fingerprint_arg, metavar="SHA256",
+                    help="refuse unless the plan now has this fingerprint (from an earlier dry run)")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--skip-volume-check", action="store_true",
@@ -682,11 +736,23 @@ def cli_main(argv: list[str]) -> int:
         results = scan_files(rep.targets(), checks, skip_network_if_allowlisted=True)
         ar.link(rep, results)
         actions = plan(rep, include_suspicious=args.include_suspicious, exclusions=args.exclusions)
+        fp = plan_fingerprint(actions, include_suspicious=args.include_suspicious,
+                              exclusions=args.exclusions)
         bad = [k for k, v in rep.hives.items() if v not in ("clean", "replayed", "missing")]
         print(f"Hives: " + ", ".join(f"{k} {v}" for k, v in rep.hives.items()))
         _print_plan(actions)
+        print(f"Plan fingerprint: sha256:{fp}")
         if bad:
             print(f"warning: unreadable hives {bad}; plan may be incomplete", file=sys.stderr)
+        if args.dry_run and args.case is not None:
+            saved = _save_plan_record(args.case, root, args.drive, rep, actions, fp,
+                                      include_suspicious=args.include_suspicious,
+                                      exclusions=args.exclusions)
+            print(f"Plan saved: {saved}")
+        if args.expect_plan and not hmac.compare_digest(fp, args.expect_plan):
+            raise RemediationError("the plan changed since it was reviewed (expected sha256:"
+                                   f"{args.expect_plan}, now sha256:{fp}); nothing was changed. "
+                                   "Check the plan again before applying")
         todo = [a for a in actions if a.kind != "manual"]
         if args.dry_run or not todo:
             return 0

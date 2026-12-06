@@ -40,6 +40,7 @@ def ui(tmp_path, monkeypatch):
     fake.write_text(FAKE)
     runner = jobs.Runner(root / web.LOCK_DIR, cli=[sys.executable, str(fake)])
     httpd, _ = web.make_server(root, port=0, token="T" * 43, runner=runner, mounts_fn=lambda: mounts)
+    httpd.mounts = mounts   # tests change volume states in place
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd, root, ro, rw, runner
     httpd.shutdown(); httpd.server_close()
@@ -179,3 +180,168 @@ def test_windows_mounts_filters(tmp_path):
             f"3 0 0:3 / / rw - btrfs /dev/nvme0n1p2 rw\n")
     m = web.windows_mounts(info)
     assert [x["path"] for x in m] == [str(win)] and m[0]["rw"] and m[0]["dirty"] is False
+
+
+# --- cleanup: plan, apply, delete originals, undo -----------------------------------
+
+FP = "c0ffee" + "0" * 58
+
+
+def save_plan(case, root_path, *, fp=FP, actions=None, include_suspicious=False):
+    """A plan as `remediate --dry-run --case` saves it, newer than any run record."""
+    import json, os
+    for r in case.glob("remediate-*.json"):
+        os.utime(r, (1, 1))
+    d = case / "plans"
+    d.mkdir(exist_ok=True)
+    acts = actions if actions is not None else [
+        {"id": "001", "kind": "delete_value", "hive": "NTUSER:logan",
+         "key": r"Software\Microsoft\Windows\CurrentVersion\Run", "value": "Updater",
+         "reason": "Run 'Updater' -> C:\\x\\updater.exe (Malware)"},
+        {"id": "002", "kind": "manual", "reason": "AppInit_DLLs: not automated"}]
+    p = d / "plan-20261206T120000000000Z.json"
+    p.write_text(json.dumps({"kind": "remediation-plan", "created": "2026-12-06T12:00:00+00:00",
+                             "root": str(root_path), "include_suspicious": include_suspicious,
+                             "fingerprint": fp, "actions": acts}))
+    return p
+
+
+def apply_form(httpd, **over):
+    return {"csrf": csrf_of(httpd), "fingerprint": FP, "confirm": "remediate",
+            "password": PW, "password2": PW, **over}
+
+
+def test_plan_runs_a_dry_run(ui):
+    httpd, root, ro, _, runner = ui
+    r, _ = post(httpd, "/case/laptop1/plan", {"csrf": csrf_of(httpd), "volume": str(ro),
+                                              "include_suspicious": "1"})
+    assert r.status == 303
+    rec = wait_done(runner, root, "laptop1")
+    assert rec["kind"] == "remediate_plan" and not rec["writes"]
+    assert rec["argv"] == ["remediate", str(ro), "--case", str(root / "laptop1"),
+                           "--include-suspicious", "--dry-run"]
+    assert post(httpd, "/case/laptop1/plan", {"csrf": csrf_of(httpd), "volume": "/"})[0].status == 409
+
+
+def test_case_page_shows_plan_and_apply(ui):
+    httpd, root, ro, rw, _ = ui
+    _, body = req(httpd, "/case/laptop1")
+    assert "Clean up" in body and "No plan yet" in body
+    save_plan(root / "laptop1", rw, actions=[{"id": "001", "kind": "delete_value", "hive": "SOFTWARE",
+                                              "key": "<script>alert(1)</script>", "value": "v",
+                                              "reason": "<img src=x onerror=alert(1)>"}])
+    _, body = req(httpd, "/case/laptop1")
+    assert "sha256:" + FP in body and f'name="fingerprint" value="{FP}"' in body
+    assert "<script>alert" not in body and "<img src=x" not in body and "&lt;script&gt;" in body
+    form = body[body.index('action="/case/laptop1/remediate"'):]
+    assert "Apply 1 change(s)</button>" in form[:form.index("</form>")], "enabled: rw, clean, idle"
+
+
+def test_apply_checks_then_runs_with_expect_plan(ui):
+    httpd, root, ro, rw, runner = ui
+    case = root / "laptop1"
+    assert post(httpd, "/case/laptop1/remediate", apply_form(httpd))[0].status == 409, "no plan yet"
+    save_plan(case, rw)
+    for over, msg in (({"fingerprint": "ab" * 32}, "newest plan"), ({"confirm": "yes"}, "Type remediate"),
+                      ({"password": "short", "password2": "short"}, "at least"),
+                      ({"password2": PW + "x"}, "match")):
+        r, body = post(httpd, "/case/laptop1/remediate", apply_form(httpd, **over))
+        assert r.status == 409 and msg in body, over
+    assert not [j for j in jobs.list_jobs(case)], "nothing started"
+    r, _ = post(httpd, "/case/laptop1/remediate", apply_form(httpd, confirm=" Remediate "))
+    assert r.status == 303
+    rec = wait_done(runner, root, "laptop1")
+    assert rec["kind"] == "remediate" and rec["writes"]
+    assert rec["argv"] == ["remediate", str(rw), "--case", str(case), "--expect-plan", FP, "--yes"]
+    log, _ = jobs.read_log(case, rec["id"])
+    assert "haspw True" in log
+    for f in case.rglob("*"):
+        if f.is_file():
+            assert PW not in f.read_text(errors="replace"), f
+
+
+def test_apply_refused_on_unready_volume(ui):
+    httpd, root, ro, rw, _ = ui
+    case = root / "laptop1"
+    save_plan(case, ro)
+    _, body = req(httpd, "/case/laptop1")
+    form = body[body.index('action="/case/laptop1/remediate"'):]
+    form = form[:form.index("</form>")]
+    assert "read-only" in form and "disabled>" in form
+    r, body = post(httpd, "/case/laptop1/remediate", apply_form(httpd))
+    assert r.status == 409 and "read-only" in body
+    save_plan(case, rw)
+    m = next(x for x in httpd.mounts if x["path"] == str(rw))
+    for dirty, msg in ((True, "dirty"), (None, "sudo")):
+        m["dirty"] = dirty
+        r, body = post(httpd, "/case/laptop1/remediate", apply_form(httpd))
+        assert r.status == 409 and msg in body, dirty
+    m["dirty"] = False
+    (rw / "hiberfil.sys").write_bytes(b"hibr" + b"\0" * 12)
+    r, body = post(httpd, "/case/laptop1/remediate", apply_form(httpd))
+    assert r.status == 409 and "hibernated" in body
+    (rw / "hiberfil.sys").write_bytes(b"\0" * 16)
+    httpd.mounts.remove(m)
+    r, body = post(httpd, "/case/laptop1/remediate", apply_form(httpd))
+    assert r.status == 409 and "mounted any more" in body
+    assert not jobs.list_jobs(case)
+
+
+def test_stale_or_empty_plan_refused(ui):
+    httpd, root, _, rw, _ = ui
+    case = root / "laptop1"
+    save_plan(case, rw, actions=[{"id": "001", "kind": "manual", "reason": "by hand"}])
+    assert "Nothing to apply" in req(httpd, "/case/laptop1")[1]
+    assert post(httpd, "/case/laptop1/remediate", apply_form(httpd))[0].status == 409
+    save_plan(case, rw)
+    (case / "remediate-29991231T000000Z.json").write_text("{}")   # a run after the plan
+    _, body = req(httpd, "/case/laptop1")
+    assert "ran after this plan" in body and 'action="/case/laptop1/remediate"' not in body
+    r, body = post(httpd, "/case/laptop1/remediate", apply_form(httpd))
+    assert r.status == 409 and "ran after this plan" in body
+
+
+def test_delete_originals_and_undo(ui, monkeypatch):
+    httpd, root, ro, rw, runner = ui
+    case = root / "laptop1"
+    (case / "quarantine" / "cgq-1.zip").write_bytes(b"zip")
+    (case / "remediation" / "cgr-1.zip").write_bytes(b"zip")
+    _, body = req(httpd, "/case/laptop1")
+    assert "cgq-1.zip" in body and "cgr-1.zip" in body and "Type <b>delete</b>" in body
+    base = {"csrf": csrf_of(httpd), "volume": str(rw), "password": "pw"}
+    for path, extra, msg in (
+            ("qremove", {"archive": "cgq-1.zip", "confirm": "remove"}, "Type delete"),
+            ("qremove", {"archive": "../cgr-1.zip", "confirm": "delete"}, "No such"),
+            ("qremove", {"archive": "cgr-1.zip", "confirm": "delete"}, "No such"),
+            ("qremove", {"archive": "cgq-1.zip", "confirm": "delete", "volume": str(ro)}, "read-only"),
+            ("qremove", {"archive": "cgq-1.zip", "confirm": "delete", "password": ""}, "password"),
+            ("undo", {"archive": "cgq-1.zip", "confirm": "undo"}, "No such")):
+        r, body = post(httpd, f"/case/laptop1/{path}", {**base, **extra})
+        assert r.status == 409 and msg in body, (path, extra)
+    r, _ = post(httpd, "/case/laptop1/qremove", {**base, "archive": "cgq-1.zip", "confirm": "delete"})
+    assert r.status == 303
+    rec = wait_done(runner, root, "laptop1")
+    arc = str((case / "quarantine" / "cgq-1.zip").resolve())
+    assert rec["argv"] == ["quarantine", "remove", arc, "--yes", "--root", str(rw)]
+    monkeypatch.setenv("FAKE_SLEEP", "2")
+    r, _ = post(httpd, "/case/laptop1/undo", {**base, "archive": "cgr-1.zip", "confirm": "undo"})
+    job_url = r.getheader("Location")
+    _, body = req(httpd, job_url)
+    assert "Cancel" not in body, "write jobs can't be cancelled from the UI"
+    r, body = post(httpd, "/case/laptop1/qremove", {**base, "archive": "cgq-1.zip", "confirm": "delete"})
+    assert r.status == 409 and "is using this volume" in body
+    rec = wait_done(runner, root, "laptop1", job_id=job_url.rsplit("/", 1)[1])
+    arc = str((case / "remediation" / "cgr-1.zip").resolve())
+    assert rec["argv"] == ["remediate", "undo", arc, "--yes", "--root", str(rw)]
+    assert "--force" not in rec["argv"]
+
+
+def test_archive_symlink_ignored(ui, tmp_path):
+    httpd, root, _, rw, _ = ui
+    case = root / "laptop1"
+    (tmp_path / "cgq-evil.zip").write_bytes(b"x")
+    (case / "quarantine" / "cgq-evil.zip").symlink_to(tmp_path / "cgq-evil.zip")
+    assert "cgq-evil.zip" not in req(httpd, "/case/laptop1")[1]
+    r, _ = post(httpd, "/case/laptop1/qremove", {"csrf": csrf_of(httpd), "archive": "cgq-evil.zip",
+                                                 "confirm": "delete", "volume": str(rw), "password": "pw"})
+    assert r.status == 409
