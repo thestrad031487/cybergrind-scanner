@@ -248,6 +248,61 @@ def archives(case: Path, sub: str) -> list[dict]:
     return out
 
 
+def _stamp(p: Path) -> str:
+    """The UTC timestamp in a scan-/remediate- record's file name."""
+    return p.stem.split("-", 1)[1] if "-" in p.stem else ""
+
+
+def _load(p: Path) -> dict:
+    try:
+        d = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def pending_persistence(case: Path, archive_name: str) -> list[str]:
+    """Startup entries that still launch files in this quarantine archive.
+
+    Deleting quarantined originals before remediation leaves their Run keys
+    and tasks behind, and the plan can no longer link them to a verdict.
+    So: take the scan that created the archive; if its autoruns point at
+    any of the archived files, the originals stay until a remediation that
+    finished after that scan has verified at least one change and hasn't
+    been undone since."""
+    src = None
+    for sp in sorted(case.glob("scan-*.json"), reverse=True):
+        if sp.is_symlink():
+            continue
+        d = _load(sp)
+        if Path((d.get("quarantine") or {}).get("archive") or "").name == archive_name:
+            src = (sp, d)
+            break
+    if src is None:
+        return []
+    linked = [e for e in ((src[1].get("autoruns") or {}).get("entries") or []) if e.get("quarantine_ids")]
+    if not linked:
+        return []
+    undone = {a["name"] for a in archives(case, "remediation") if "undone" in a["events"]}
+    for rp_ in case.glob("remediate-*.json"):
+        if rp_.is_symlink() or _stamp(rp_) < _stamp(src[0]):
+            continue
+        rec = _load(rp_)
+        if not rec.get("completed") or Path(rec.get("archive") or "").name in undone:
+            continue
+        if any(a.get("status") == "verified" for a in rec.get("actions") or []):
+            return []
+    return [f"{e.get('location')} '{e.get('name')}'" for e in linked]
+
+
+def pending_message(pending: list[str]) -> str:
+    n = len(pending)
+    return (f"{n} startup entr{'ies' if n != 1 else 'y'} still launch{'' if n != 1 else 'es'} these files "
+            f"({'; '.join(pending)}). Check and apply the remediation plan first (steps 1 and 2): deleting "
+            "the files first would leave those entries behind with nothing to link them to. To delete "
+            "anyway, run quarantine remove from a terminal.")
+
+
 def write_blockers(m: dict | None, busy: str | None = None) -> list[str]:
     """Why a write job can't run on this mount right now ([] = it can).
     The CLI checks all of this again; this is so the page can say why."""
@@ -428,7 +483,7 @@ def cleanup_card(case: Path, csrf: str, mounts: list[dict], busy_fn=lambda v: No
            "<p class=\"mute\">The order that works: scan with quarantine, check and apply the "
            "remediation plan, delete the quarantined originals, save the report. Each write step keeps an "
            "encrypted copy of what it changes; the malware files themselves are only deleted in step 3, "
-           "and `quarantine restore` can bring them back.</p>"]
+           "and <span class=\"mono\">quarantine restore</span> can bring them back.</p>"]
 
     # 1. plan
     out.append(f"<form method=\"post\" action=\"/case/{q}/plan\">{_csrf(csrf)}"
@@ -490,13 +545,18 @@ def cleanup_card(case: Path, csrf: str, mounts: list[dict], busy_fn=lambda v: No
         out.append(f"<p class=\"mute\">{_e(intro)}</p>{_blocked(vol_blockers)}")
         for a in arcs:
             hist = ", ".join(a["events"][-3:]) or "no log"
+            own = []
+            if kind == "quarantine_remove":
+                pending = pending_persistence(case, a["name"])
+                if pending:
+                    own = [pending_message(pending)]
             out.append(f"<form method=\"post\" action=\"/case/{q}/{'qremove' if sub == 'quarantine' else 'undo'}\">"
                        f"{_csrf(csrf)}<input type=\"hidden\" name=\"archive\" value=\"{_e(a['name'])}\">"
                        f"<p class=\"mono\">{_e(a['name'])} <span class=\"mute\">({a['size']:,} bytes; "
-                       f"log: {_e(hist)})</span></p>{_volume_select(usable or mounts, vol)}"
+                       f"log: {_e(hist)})</span></p>{_blocked(own)}{_volume_select(usable or mounts, vol)}"
                        f"{_word(WORDS[kind])}<label>Archive password <input type=\"password\" "
                        "name=\"password\" autocomplete=\"current-password\"></label>"
-                       f"{_button(label, vol_blockers)}</form>")
+                       f"{_button(label, vol_blockers + own)}</form>")
     out.append("</div>")
     return "".join(out)
 
@@ -796,6 +856,10 @@ class Handler(BaseHTTPRequestHandler):
         arc = next((case / sub / a["name"] for a in archives(case, sub) if a["name"] == name), None)
         if arc is None:
             raise jb.JobError(f"No such {sub} archive in this case.")
+        if kind == "quarantine_remove":
+            pending = pending_persistence(case, name)
+            if pending:
+                raise jb.JobError(pending_message(pending))
         self._confirmed(form, kind)
         m = self._ready_mount(form.get("volume", ""))
         pw = form.get("password", "")

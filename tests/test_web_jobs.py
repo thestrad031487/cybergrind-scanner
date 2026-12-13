@@ -345,3 +345,71 @@ def test_archive_symlink_ignored(ui, tmp_path):
     r, _ = post(httpd, "/case/laptop1/qremove", {"csrf": csrf_of(httpd), "archive": "cgq-evil.zip",
                                                  "confirm": "delete", "volume": str(rw), "password": "pw"})
     assert r.status == 409
+
+
+def _linked_scan(case, stamp="20261212T010000Z", archive="cgq-2.zip"):
+    """A scan that quarantined into `archive` and found autoruns launching those files."""
+    import json
+    (case / "quarantine" / archive).write_bytes(b"zip")
+    (case / f"scan-{stamp}.json").write_text(json.dumps({
+        "mode": "offline-windows-autoruns", "started": "s", "finished": "f", "summary": {}, "results": [],
+        "quarantine": {"archive": str(case / "quarantine" / archive), "quarantined": [], "not_actioned": []},
+        "autoruns": {"entries": [
+            {"location": "HKU\\logan\\Run", "name": "Updater", "verdict": "Malware", "quarantine_ids": ["0001"]},
+            {"location": "Task:\\SysCacheUpdate", "name": "SysCacheUpdate", "verdict": "Malware",
+             "quarantine_ids": ["0002"]},
+            {"location": "HKU\\logan\\Run", "name": "OneDrive", "verdict": None, "quarantine_ids": []}]}}))
+
+
+def _remediation(case, stamp, *, archive="cgr-2.zip", verified=True, completed=True):
+    import json
+    (case / "remediation" / archive).write_bytes(b"zip")
+    (case / f"remediate-{stamp}.json").write_text(json.dumps({
+        "kind": "remediation", "completed": completed, "archive": str(case / "remediation" / archive),
+        "actions": [{"id": "001", "kind": "delete_value", "status": "verified" if verified else "failed"}]}))
+
+
+def test_delete_originals_waits_for_remediation(ui):
+    """Deleting quarantined files before remediation would strand their autoruns."""
+    httpd, root, _, rw, runner = ui
+    case = root / "laptop1"
+    _linked_scan(case)
+    form = {"csrf": csrf_of(httpd), "volume": str(rw), "password": "pw", "archive": "cgq-2.zip",
+            "confirm": "delete"}
+
+    # Blocked: two startup entries still launch the archived files.
+    assert web.pending_persistence(case, "cgq-2.zip") == ["HKU\\logan\\Run 'Updater'",
+                                                          "Task:\\SysCacheUpdate 'SysCacheUpdate'"]
+    _, body = req(httpd, "/case/laptop1")
+    assert "2 startup entries still launch these files" in body
+    assert "`" not in body.split("Clean up", 1)[1].split("Cleanup report", 1)[0], "no stray backticks"
+    r, body = post(httpd, "/case/laptop1/qremove", form)
+    assert r.status == 409 and "apply the remediation plan first" in body
+
+    # A remediation from before the scan, an unfinished one, or one with no
+    # verified change doesn't count.
+    _remediation(case, "20261211T000000Z", archive="cgr-old.zip")
+    _remediation(case, "20261212T020000Z", archive="cgr-a.zip", completed=False)
+    _remediation(case, "20261212T030000Z", archive="cgr-b.zip", verified=False)
+    assert web.pending_persistence(case, "cgq-2.zip")
+
+    # Applied after the scan: unblocked.
+    _remediation(case, "20261212T040000Z", archive="cgr-2.zip")
+    assert web.pending_persistence(case, "cgq-2.zip") == []
+    r, _ = post(httpd, "/case/laptop1/qremove", form)
+    assert r.status == 303
+    wait_done(runner, root, "laptop1")
+
+    # Undone: the entries are back, so it blocks again.
+    (case / "remediation" / "cgr-2.zip.log.jsonl").write_text('{"action": "created"}\n{"action": "undone"}\n')
+    assert web.pending_persistence(case, "cgq-2.zip")
+    r, body = post(httpd, "/case/laptop1/qremove", form)
+    assert r.status == 409
+
+
+def test_archives_without_linked_autoruns_are_not_blocked(ui):
+    httpd, root, *_ = ui
+    case = root / "laptop1"
+    (case / "quarantine" / "cgq-3.zip").write_bytes(b"zip")       # no scan made it
+    assert web.pending_persistence(case, "cgq-3.zip") == []
+    assert web.pending_persistence(case, "cgq-1.zip") == [], "make_case's autoruns link no quarantine ids"
