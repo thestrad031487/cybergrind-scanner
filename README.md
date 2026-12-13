@@ -129,7 +129,7 @@ It prints a one-time link to a page on 127.0.0.1 (nothing else can reach it; use
 - Scans use one core.
 - It's an offline cleaner. It does nothing for a running system beyond scanning files.
 
-See `docs/threat-model.md` for what the tool trusts and what it doesn't.
+See `docs/architecture.md` for how the code is laid out, and `docs/threat-model.md` for what the tool trusts and what it doesn't.
 
 ## License
 
