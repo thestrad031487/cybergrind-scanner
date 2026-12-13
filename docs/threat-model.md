@@ -35,6 +35,7 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 - The NTFS dirty-flag reader checks the boot sector signature, sanity-checks the geometry and applies MFT fixups. A torn or forged record fails with an error instead of a guess.
 - YARA and TLSH run inside their own libraries. YARA is C code and is the most exposed component here: keep yara-python current.
 - hivex (C) only ever opens a copy that regipy has already parsed and verified, never the original from the disk.
+- Code signatures and catalogs go through a small DER parser that checks every length against its parent; certificates are parsed by `cryptography`. Any exception while reading a file's signature marks it unverified instead of stopping the scan. A fuzz run over 9,000 corrupted signed files found nothing that got past that.
 
 ### Escaping the volume
 
@@ -58,6 +59,8 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 ### False clean
 
 - Allowlists can only lower PUP or Suspicious to Clean, never Malware. NSRL ("shipped in some package") contains offensive tools and the EICAR file, so it's not a safety list.
+- A Microsoft signature is treated as an allowlist hit, with the same limit. Revocation can't be checked offline, so a stolen and later revoked Microsoft certificate would still pass. Only chains to the pinned Microsoft roots count. Third-party drivers signed through WHQL and certificates from Microsoft's identity-verified signing service are left out, because both have been used to sign malicious code.
+- A catalog only counts if Microsoft signed it, so dropping a `.cat` file into CatRoot gets an attacker nothing.
 - A scan where any check errored reports exit code 2, not 0.
 - The scanner doesn't act on matches inside system databases or shell history (registry hives, PSReadLine history, Windows Search index, System32). Those almost always contain the string, not the program, and deleting them breaks Windows.
 - Files over the size limit are skipped and counted, not silently ignored. Padding a file past the limit is a known evasion trick; see Limits.
@@ -84,6 +87,6 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 
 ## Known gaps
 
-- No code-signing (Authenticode) check yet.
+- The signature check doesn't check revocation, doesn't follow nested (dual) signatures, and trusts no publisher except Microsoft.
 - Files over 200 MB are skipped in `--windows` mode by default.
 - regipy's transaction-log replay leaves a stale header checksum; the tool fixes it before hivex sees the file. If regipy fixes this upstream the workaround is harmless.

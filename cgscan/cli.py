@@ -50,8 +50,11 @@ def scan_files(files: list[Path], checks,
     for f in files:
         r = ScanResult(path=f)
         for c in checks:
+            allowlisted = any(p.name.startswith("allowlist:") for p in r.properties)
+            if allowlisted and getattr(c, "skip_if_allowlisted", False):
+                continue
             if (skip_network_if_allowlisted and getattr(c, "network", False)
-                    and any(p.name.startswith("allowlist:") for p in r.properties)):
+                    and allowlisted):
                 continue
             try:
                 for prop in c.run(f):
@@ -60,6 +63,18 @@ def scan_files(files: list[Path], checks,
                 r.errors.append(f"{c.name}: {e}")
         results.append(r)
     return results
+
+
+def _signature_check(win_root: Path | None) -> list:
+    """The Authenticode check, or nothing if `cryptography` isn't installed.
+    On a Windows volume it also reads the signed catalogs in CatRoot."""
+    try:
+        from cgscan.checks.signature_check import SignatureCheck
+    except ImportError as e:
+        print(f"note: signature check disabled ({e}); "
+              "pip install cryptography to enable it", file=sys.stderr)
+        return []
+    return [SignatureCheck(win_root)]
 
 
 def scan_path(target: Path, checks) -> list[ScanResult]:
@@ -295,7 +310,8 @@ def main(argv=None):
         except qt.QuarantineError as e:
             return _fatal(str(e), label, args.json, started)
     try:
-        checks = [AllowlistCheck(), YaraCheck(args.rules), HashCheck(), FuzzyCheck()]
+        checks = [AllowlistCheck(), *_signature_check(win_root),
+                  YaraCheck(args.rules), HashCheck(), FuzzyCheck()]
     except Exception as e:
         return _fatal(f"failed to initialise checks: {e}", label, args.json, started)
 

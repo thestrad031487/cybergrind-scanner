@@ -6,3 +6,4 @@ pyzipper>=0.3
 regipy>=6.5
 defusedxml>=0.7
 LnkParse3>=1.6
+cryptography>=41

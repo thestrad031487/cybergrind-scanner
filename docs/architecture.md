@@ -16,7 +16,7 @@ flowchart TB
     end
     subgraph engine[Scan engine]
         core[core.py<br/>evidence to verdict]
-        checks[checks/<br/>allowlist, YARA, hash, TLSH]
+        checks[checks/<br/>allowlist, signature, YARA, hash, TLSH]
         bloom[bloom.py<br/>allowlist filters]
     end
     subgraph disk[On disk]
@@ -43,8 +43,11 @@ cybergrind-scanner/
 │   ├── core.py                  Verdict and Property: checks add evidence, highest weight wins
 │   ├── config.py                small .env loader
 │   ├── bloom.py                 memory-mapped Bloom filters for allowlists
+│   ├── authenticode.py          PE hash, PKCS#7 and catalog parsing, chain to pinned roots
+│   ├── roots/microsoft.pem      the Microsoft root certificates the signature check trusts
 │   ├── checks/
 │   │   ├── allowlist_check.py   known-good hashes; can lower PUP/Suspicious, never Malware
+│   │   ├── signature_check.py   Microsoft signatures, embedded or via CatRoot catalogs
 │   │   ├── yara_check.py        YARA rules; rule metadata sets the verdict
 │   │   ├── hash_check.py        MalwareBazaar lookup by SHA-256 (needs CGSCAN_MB_KEY)
 │   │   └── fuzzy_check.py       TLSH similarity to known-bad samples
@@ -62,7 +65,7 @@ cybergrind-scanner/
 └── wazuh/                       real-time and nightly scanning on a Linux server with Wazuh
 ```
 
-Kept out of git on purpose: `.env` (keys and settings), `data/` (allowlist `.bloom` files and local archives), `samples/` (test hive copies), `rules/vendor/` (YARA Forge, which keeps its own licences) and case folders, which live wherever `--case` points.
+Kept out of git on purpose: `.env` (keys and settings), `data/` (allowlist `.bloom` files and local archives), `samples/` (test hive copies and signed Windows files), `rules/vendor/` (YARA Forge, which keeps its own licences) and case folders, which live wherever `--case` points.
 
 ## Modules
 
@@ -73,6 +76,8 @@ Kept out of git on purpose: `.env` (keys and settings), `data/` (allowlist `.blo
 `checks/` are independent. Each has a `name`, a `run(path)` that returns properties, and `network = True` if it calls out (only the MalwareBazaar check). `cli.scan_files` runs them in order and skips network checks for allowlisted files during full-disk scans.
 
 `bloom.py` maps allowlist files read-only, so the 1.5 GB NSRL filter costs about 30 MB of memory.
+
+`authenticode.py` verifies Windows code signatures without a network connection. It hashes a PE file the way Authenticode does, checks the PKCS#7 signature and its timestamp, and follows the certificate chain to a root in `roots/microsoft.pem`. The roots' SHA-256 fingerprints are also pinned in the code, so editing the PEM file alone can't add one. On a Windows volume it also loads every catalog in `System32\CatRoot`, because most system files have no signature of their own and are listed in a signed catalog instead. `checks/signature_check.py` turns the result into an `allowlist:authenticode` property for Microsoft-signed files. It rates a file Suspicious when its signature verifies but no longer matches the file, or when a certificate names Microsoft without chaining to a Microsoft root. The ASN.1 is read by a small DER parser in the module, so the only extra dependency is `cryptography`.
 
 ### Offline Windows volumes
 

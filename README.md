@@ -8,7 +8,7 @@ This is a personal project. I use it on my own machines, family machines and tes
 
 ## What it does
 
-- Scans files with four checks: SHA-256 allowlists (NSRL and your own, as Bloom filters), YARA rules, a MalwareBazaar hash lookup, and TLSH fuzzy matching against known-bad samples.
+- Scans files with five checks: SHA-256 allowlists (NSRL and your own, as Bloom filters), an offline Authenticode signature check, YARA rules, a MalwareBazaar hash lookup, and TLSH fuzzy matching against known-bad samples.
 - Scans an offline Windows volume (`--windows`): refuses read-write mounts, skips pagefile/hiberfil and System Volume Information, never follows junctions, reports `C:\` paths.
 - Quarantines flagged files into an AES-256 encrypted zip before anything is deleted, and can restore them.
 - Reads what starts automatically from the offline registry hives, scheduled tasks and Startup folders (`--autoruns`), and links each entry to the verdict of the file it launches.
@@ -22,6 +22,7 @@ This is a personal project. I use it on my own machines, family machines and tes
 - It refuses hibernated volumes (Fast Startup). Windows would resume from memory and undo the changes.
 - It only acts on autoruns whose target file was rated Malware (Suspicious is opt-in). It never touches registry hives, shell history, the Windows Search index or System32 when quarantining, because a match inside those is almost always a string, not a dropped binary.
 - An allowlist hit can lower a weak verdict to Clean but can never hide Malware. NSRL includes offensive tools and even the EICAR test file.
+- A Microsoft signature counts the same way. Signatures and the catalogs in `System32\CatRoot` are verified offline against pinned Microsoft roots, but revocation can't be checked without a network, so a signature can quiet a weak finding and never a Malware verdict. Third-party drivers signed through Microsoft's WHQL program don't count as Microsoft.
 - Take a disk image first if the data matters. Backups and undo cover what this tool changes, not a failing disk.
 
 ## Install
@@ -123,7 +124,7 @@ It prints a one-time link to a page on 127.0.0.1 (nothing else can reach it; use
 
 ## Limits
 
-- No code-signing check yet, so unsigned-but-legitimate software only gets cleared by an allowlist. NSRL RDS 2026.03 covered about 44% of the files on a September 2026 Windows 11 build.
+- The signature check only trusts Microsoft. Other vendors' software is still only cleared by an allowlist, and NSRL RDS 2026.03 covered about 44% of the files on a September 2026 Windows 11 build. Revocation isn't checked, and nested (dual) signatures aren't followed.
 - AppInit_DLLs and BootExecute changes are reported but left for a person. WMI subscriptions, COM hijacks and browser extensions aren't covered.
 - Files over 200 MB are skipped in `--windows` mode by default (`--max-size`).
 - Scans use one core.
