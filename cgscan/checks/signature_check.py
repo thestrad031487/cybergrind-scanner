@@ -51,6 +51,10 @@ class SignatureCheck(Check):
             except (OSError, ValueError):
                 self.roots = None
 
+    def prepare(self) -> None:
+        """Load the catalog index now, so forked scan workers share it."""
+        _ = self.catalogs
+
     @property
     def catalogs(self) -> A.CatalogIndex | None:
         if not self._catalogs_tried:

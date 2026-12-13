@@ -40,30 +40,71 @@ def read_file_list(src: str) -> list[Path]:
     return [Path(line.rstrip("\r")) for line in text.split("\n") if line.strip()]
 
 
+def _scan_one(f: Path, checks, skip_network_if_allowlisted: bool) -> ScanResult:
+    r = ScanResult(path=f)
+    for c in checks:
+        allowlisted = any(p.name.startswith("allowlist:") for p in r.properties)
+        if allowlisted and getattr(c, "skip_if_allowlisted", False):
+            continue
+        network = getattr(c, "network", False)
+        if skip_network_if_allowlisted and network and allowlisted:
+            continue
+        try:
+            if network and _NET_SLOTS is not None:
+                with _NET_SLOTS:
+                    props = c.run(f)
+            else:
+                props = c.run(f)
+            for prop in props:
+                r.add(prop)
+        except Exception as e:
+            r.errors.append(f"{c.name}: {e}")
+    return r
+
+
+# Set in the parent just before the worker pool forks, so workers inherit the
+# checks (compiled YARA rules, catalog index) instead of building their own.
+_WORKER: tuple | None = None
+# Caps concurrent network lookups across all workers.
+_NET_SLOTS = None
+NET_CONCURRENCY = 2
+
+
+def _work(f: Path) -> ScanResult:
+    checks, skip = _WORKER
+    return _scan_one(f, checks, skip)
+
+
 def scan_files(files: list[Path], checks,
-               skip_network_if_allowlisted: bool = False) -> list[ScanResult]:
+               skip_network_if_allowlisted: bool = False, jobs: int = 1) -> list[ScanResult]:
     """Run every check on every file. With skip_network_if_allowlisted, a file
     that already hit an allowlist (checks run in order, so put AllowlistCheck
     first) skips network checks. That keeps a whole-Windows-drive scan from
     sending 100k+ NSRL-known system files to MalwareBazaar. Local checks (YARA,
-    TLSH) still run, so allowlisted files can still be caught as malware."""
-    results = []
-    for f in files:
-        r = ScanResult(path=f)
-        for c in checks:
-            allowlisted = any(p.name.startswith("allowlist:") for p in r.properties)
-            if allowlisted and getattr(c, "skip_if_allowlisted", False):
-                continue
-            if (skip_network_if_allowlisted and getattr(c, "network", False)
-                    and allowlisted):
-                continue
-            try:
-                for prop in c.run(f):
-                    r.add(prop)
-            except Exception as e:
-                r.errors.append(f"{c.name}: {e}")
-        results.append(r)
-    return results
+    TLSH) still run, so allowlisted files can still be caught as malware.
+
+    With jobs > 1 the files are split across forked worker processes. Results
+    come back in the same order as `files`, so output is identical."""
+    global _WORKER, _NET_SLOTS
+    if jobs <= 1 or len(files) < 2 * jobs:
+        return [_scan_one(f, checks, skip_network_if_allowlisted) for f in files]
+    import multiprocessing as mp
+    for c in checks:
+        prepare = getattr(c, "prepare", None)
+        if prepare is not None:
+            prepare()           # load shared state once, before the fork
+    ctx = mp.get_context("fork")
+    _WORKER = (checks, skip_network_if_allowlisted)
+    _NET_SLOTS = ctx.BoundedSemaphore(NET_CONCURRENCY)
+    try:
+        # Pool forks its workers in the constructor, before it starts its own
+        # helper threads, so the fork happens in a single-threaded process.
+        with ctx.Pool(jobs) as pool:
+            chunk = max(1, min(64, len(files) // (jobs * 16)))
+            return list(pool.imap(_work, files, chunksize=chunk))
+    finally:
+        _WORKER = None
+        _NET_SLOTS = None
 
 
 def _signature_check(win_root: Path | None) -> list:
@@ -78,12 +119,12 @@ def _signature_check(win_root: Path | None) -> list:
     return [SignatureCheck(win_root)]
 
 
-def scan_path(target: Path, checks) -> list[ScanResult]:
+def scan_path(target: Path, checks, jobs: int = 1) -> list[ScanResult]:
     if target.is_file():
         files = [target]
     else:
         files = [p for p in target.rglob("*") if p.is_file()]
-    return scan_files(files, checks)
+    return scan_files(files, checks, jobs=jobs)
 
 
 def worst_verdict(results: list[ScanResult]) -> Verdict:
@@ -191,6 +232,9 @@ def main(argv=None):
                          f"YARA on their first and last {bigfile.CHUNK_MB} MB (or the program "
                          f"without appended data), no TLSH (default {bigfile.BIG_FILE_MB}, "
                          "or CGSCAN_BIG_FILE_MB; 0 = scan everything whole)")
+    ap.add_argument("--jobs", type=int, default=1, metavar="N",
+                    help="scan with N worker processes (0 = one per CPU core; default 1). "
+                         "Workers share the loaded rules, but each needs memory while it works")
     ap.add_argument("--json", action="store_true", help="print a JSON report to stdout")
     ap.add_argument("--all", action="store_true", help="include clean files in JSON output")
     ap.add_argument("--case", type=Path, metavar="DIR",
@@ -234,6 +278,9 @@ def main(argv=None):
         ap.error("give either a target or --files-from, not both")
     if args.windows and args.files_from is not None:
         ap.error("--windows needs a target directory, not --files-from")
+    if args.jobs < 0:
+        ap.error("--jobs must be 0 or more")
+    jobs = args.jobs or (os.cpu_count() or 1)
     started = _now()
     label = args.target if args.target is not None else f"files-from:{args.files_from}"
     skipped = 0
@@ -326,9 +373,10 @@ def main(argv=None):
         return _fatal(f"failed to initialise checks: {e}", label, args.json, started)
 
     if files is not None:
-        results = scan_files(files, checks, skip_network_if_allowlisted=args.windows)
+        results = scan_files(files, checks, skip_network_if_allowlisted=args.windows,
+                             jobs=jobs)
     else:
-        results = scan_path(args.target, checks)
+        results = scan_path(args.target, checks, jobs=jobs)
     code = exit_code_for(results)
 
     qrep = None

@@ -74,7 +74,7 @@ Kept out of git on purpose: `.env` (keys and settings), `data/` (allowlist `.blo
 
 `core.py` holds the whole verdict model. A `ScanResult` collects `Property` objects, each saying which verdict it argues for (Clean, PUP, Suspicious, Malware). The result's verdict is the highest weight, with one exception: an `allowlist:` property turns PUP or Suspicious into Clean but never touches Malware, because allowlists like NSRL include offensive tools and even the EICAR test file.
 
-`checks/` are independent. Each has a `name`, a `run(path)` that returns properties, and `network = True` if it calls out (only the MalwareBazaar check). `cli.scan_files` runs them in order and skips network checks for allowlisted files during full-disk scans.
+`checks/` are independent. Each has a `name`, a `run(path)` that returns properties, and `network = True` if it calls out (only the MalwareBazaar check). `cli.scan_files` runs them in order and skips network checks for allowlisted files during full-disk scans. With `--jobs N` it forks N workers after calling each check's optional `prepare()` (the signature check loads its catalog index there), so workers inherit the loaded rules instead of building their own; results come back in the original order, and a shared semaphore keeps network lookups at two at a time.
 
 `bloom.py` maps allowlist files read-only, so the 1.5 GB NSRL filter costs about 30 MB of memory.
 
