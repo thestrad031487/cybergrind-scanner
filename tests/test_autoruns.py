@@ -363,3 +363,51 @@ def test_real_volume_collects():
     assert rep.hives.get("SOFTWARE") in ("clean", "replayed")
     assert rep.hives.get("SYSTEM") in ("clean", "replayed")
     assert rep.entries
+
+
+def test_annotate_signatures_flags_unsigned_user_programs(vol):
+    c = ar.Collector(vol)
+    c.ntuser(FakeHive(nest(r"Software\Microsoft\Windows\CurrentVersion\Run",
+                           {"Updater": r"%APPDATA%\Updater\updater.exe"})), "logan")
+    exe = vol / "Users/logan/AppData/Roaming/Updater/updater.exe"
+    e = c.rep.entries[0]
+    assert not e.noteworthy
+    calls = []
+
+    def describe(p):
+        calls.append(p)
+        return {"status": "unsigned", "signer": "", "how": ""}
+
+    ar.annotate_signatures(c.rep, describe)
+    assert calls == [exe]
+    assert "unsigned_target" in e.flags and e.noteworthy
+    assert e.to_dict()["targets"][0]["signature"]["status"] == "unsigned"
+
+
+def test_signed_or_system_targets_are_not_noteworthy():
+    e = ar.Entry("run_key", "HKU\\x", "OneDrive", "x", flags=["user_writable_path"])
+    t = ar.Target("C:\\Users\\x\\AppData\\Local\\OneDrive\\OneDrive.exe", Path("/nonexistent"), True)
+    e.targets.append(t)
+    rep = ar.AutorunsReport(entries=[e])
+    ar.annotate_signatures(rep, lambda p: {"status": "microsoft", "signer": "Microsoft Corporation", "how": ""})
+    assert "unsigned_target" not in e.flags and not e.noteworthy
+    # unsigned but in a system folder: shown, not flagged as noteworthy
+    e2 = ar.Entry("service", "HKLM\\x", "svc", "x", flags=[])
+    e2.targets.append(ar.Target("C:\\Windows\\System32\\x.exe", Path("/nonexistent"), True))
+    rep2 = ar.AutorunsReport(entries=[e2])
+    ar.annotate_signatures(rep2, lambda p: {"status": "unsigned", "signer": "", "how": ""})
+    assert "unsigned_target" in e2.flags and not e2.noteworthy
+    # non-PE (describe returns None) and missing targets get nothing
+    e3 = ar.Entry("startup", "x", "y", "z", flags=["user_writable_path"])
+    e3.targets += [ar.Target("C:\\a.vbs", Path("/nonexistent"), True),
+                   ar.Target("C:\\gone.exe", None, False)]
+    ar.annotate_signatures(ar.AutorunsReport(entries=[e3]), lambda p: None)
+    assert e3.targets[0].signature is None and not e3.noteworthy
+
+
+@pytest.mark.parametrize("status,text", [
+    ("microsoft", "signed by S"), ("other", "signed by S, not a trusted publisher"),
+    ("unsigned", "unsigned"), ("mismatch", "signature by S doesn't match the file"),
+    ("fake", "fake Microsoft signature (S)"), ("unverified", "signature could not be checked")])
+def test_signature_label(status, text):
+    assert ar.signature_label({"status": status, "signer": "S"}) == text

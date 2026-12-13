@@ -336,6 +336,9 @@ def main(argv=None):
 
     if autoruns is not None:
         ar.link(autoruns, results, qrep.quarantined if qrep is not None else None)
+        sig = next((c for c in checks if getattr(c, "name", "") == "signature"), None)
+        if sig is not None:
+            ar.annotate_signatures(autoruns, sig.describe)
 
     if args.json or args.case is not None:
         report = build_report(label, results, args.all, started, skipped,
@@ -410,7 +413,8 @@ def _print_autoruns(rep) -> None:
             print(f"      cmd: {e.command[:200]}")
         for t in e.targets:
             state = "" if t.exists else " (missing)"
-            print(f"      -> {t.win_path}{state}" + (f"  [{t.role}]" if t.role != "image" else ""))
+            print(f"      -> {t.win_path}{state}" + (f"  [{t.role}]" if t.role != "image" else "")
+                  + (f"  ({ar.signature_label(t.signature)})" if t.signature else ""))
         if e.quarantine_ids:
             print(f"      quarantine item(s): {', '.join(e.quarantine_ids)}")
         print(f"      flags: {', '.join(e.flags) or '-'}")

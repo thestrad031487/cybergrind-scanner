@@ -61,21 +61,48 @@ class SignatureCheck(Check):
                     self._catalogs = A.CatalogIndex(folder, self.roots)
         return self._catalogs
 
-    def run(self, path: Path) -> list[Property]:
+    def _verify(self, path: Path) -> A.SigResult | None:
+        """SigResult for a PE file, None for anything else. Raises on
+        unexpected parser errors; callers decide how to report those."""
         if self.roots is None:
-            return []
+            return None
         try:
             with open(path, "rb") as fh:
                 if fh.read(2) != b"MZ":
-                    return []
+                    return None
             r = A.verify_file(path, None, self.roots)
             if r.status != "trusted" and self.win_root is not None:
                 r = A.verify_file(path, self.catalogs, self.roots)
         except (A.FormatError, OSError):
-            return []
+            return None
+        return r
+
+    def describe(self, path: Path) -> dict | None:
+        """Short signature summary for reports: status is one of microsoft,
+        other, unsigned, mismatch, fake, unverified. None if not a PE file."""
+        try:
+            r = self._verify(path)
+        except Exception:   # noqa: BLE001 - hostile files; report, don't crash
+            return {"status": "unverified", "signer": "", "how": "could not parse the signature"}
+        if r is None:
+            return None
+        status = {"trusted": "microsoft", "untrusted": "other", "invalid": "unverified"
+                  }.get(r.status, r.status)
+        how = r.source.replace("catalog:", "catalog ")
+        if r.when:
+            how = f"{how}, {r.when:%Y-%m-%d}" if how else f"{r.when:%Y-%m-%d}"
+        if status in ("other", "unverified", "fake") and r.detail:
+            how = f"{how}; {r.detail}" if how else r.detail
+        return {"status": status, "signer": r.signer, "how": how}
+
+    def run(self, path: Path) -> list[Property]:
+        try:
+            r = self._verify(path)
         except Exception:   # noqa: BLE001 - parsing hostile files; never kill the scan
             return [Property("signature:unverified", Verdict.CLEAN,
                              "could not parse the signature")]
+        if r is None:
+            return []
         when = f", signed {r.when:%Y-%m-%d}" if r.when else ""
         where = r.source.replace("catalog:", "catalog ")
         if r.status == "trusted":

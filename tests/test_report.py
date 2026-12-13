@@ -106,3 +106,21 @@ def test_cli_writes_private_file(tmp_path, capsys):
     assert out.exists() and (out.stat().st_mode & 0o777) == 0o600
     assert "DESKTOP-TEST" in out.read_text()
     assert rp.cli_main([str(tmp_path / "nope")]) == 2
+
+
+def test_autorun_signatures_shown_and_escaped(tmp_path):
+    case = make_case(tmp_path)
+    scan_file = case / "scan-20261128T100000Z.json"
+    d = json.loads(scan_file.read_text())
+    entries = d["autoruns"]["entries"]
+    entries[0]["targets"][0]["signature"] = {"status": "unsigned", "signer": "", "how": ""}
+    entries.append({"noteworthy": True, "category": "run_key", "location": "HKU\\x\\Run",
+                    "name": "Helper", "verdict": None, "flags": ["fake"],
+                    "targets": [{"win_path": "C:\\Users\\x\\h.exe", "exists": True,
+                                 "signature": {"status": "fake", "signer": "<b>Microsoft</b>",
+                                               "how": "embedded\"><script>"}}]})
+    scan_file.write_text(json.dumps(d))
+    html = rp.render(rp.summarise(rp.load_case(case)))
+    assert '<span class="bad">unsigned</span>' in html
+    assert "fake Microsoft signature (&lt;b&gt;Microsoft&lt;/b&gt;)" in html
+    assert "<script" not in html.lower() and "<b>Microsoft" not in html

@@ -249,6 +249,16 @@ def _p(v) -> str:
     return _e(v).replace("\\", "\\<wbr>")
 
 
+def _sig(sig: dict | None) -> str:
+    """Signature of an autorun target, as a short coloured line."""
+    if not sig:
+        return ""
+    from cgscan.autoruns import signature_label
+    cls = {"microsoft": "ok", "other": "mute", "unverified": "mute"}.get(sig.get("status"), "bad")
+    title = f' title="{_e(sig.get("how"))}"' if sig.get("how") else ""
+    return f'<br><span class="{cls}"{title}>{_e(signature_label(sig))}</span>'
+
+
 def _tag(verdict: str | None) -> str:
     v = verdict or "Unknown"
     return f'<span class="tag {_e(v)}">{_e(v)}</span>'
@@ -313,6 +323,7 @@ def render(s: dict, *, generated: str | None = None, case_name: str = "") -> str
             add("<table><tr><th>Where</th><th>Starts</th><th>Verdict</th><th>Why it's listed</th></tr>")
             for e in s["noteworthy"]:
                 targets = "<br>".join(_p(t.get("win_path")) + ("" if t.get("exists") else " <span class=\"mute\">(missing)</span>")
+                                      + _sig(t.get("signature"))
                                       for t in e.get("targets") or [])
                 add(f"<tr><td class=\"mono\">{_p(e.get('location'))}<br><b>{_e(e.get('name'))}</b></td>"
                     f"<td class=\"mono\">{targets or _p(e.get('command'))}</td>"

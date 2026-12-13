@@ -109,6 +109,9 @@ class Target:
     path: Path | None = None        # on the mounted volume, if it resolved
     exists: bool = False
     role: str = "image"            # image | argument | dll
+    # From the Authenticode check: {"status", "signer", "how"}; None if the
+    # target isn't a PE file or wasn't checked.
+    signature: dict | None = None
 
 
 @dataclass
@@ -139,7 +142,11 @@ class Entry:
             return True
         # A launcher in a user folder whose file is gone: often what's left
         # after something was cleaned (or quarantined) without its autorun.
-        return "target_missing" in self.flags and "user_writable_path" in self.flags
+        if "target_missing" in self.flags and "user_writable_path" in self.flags:
+            return True
+        # An unsigned program started from a folder the user can write to is
+        # the classic dropper pattern; signed software rarely runs from there.
+        return "unsigned_target" in self.flags and "user_writable_path" in self.flags
 
     def to_dict(self) -> dict:
         return {
@@ -147,7 +154,9 @@ class Entry:
             "category": self.category, "location": self.location, "name": self.name,
             "command": self.command, "user": self.user,
             "targets": [{"win_path": t.win_path, "path": str(t.path) if t.path else None,
-                         "exists": t.exists, "role": t.role} for t in self.targets],
+                         "exists": t.exists, "role": t.role,
+                         **({"signature": dict(t.signature)} if t.signature else {})}
+                        for t in self.targets],
             "flags": list(self.flags), "verdict": self.verdict,
             "quarantine_ids": list(self.quarantine_ids), **({"detail": self.detail} if self.detail else {}),
             "source": dict(self.source),
@@ -881,6 +890,39 @@ def require() -> None:
     if missing:
         raise RuntimeError("--autoruns needs " + ", ".join(missing) +
                            " (.venv/bin/pip install -r requirements.txt)")
+
+
+def signature_label(sig: dict) -> str:
+    """One line for a target's signature, for the terminal and the report."""
+    st, who = sig.get("status"), sig.get("signer") or "?"
+    return {"microsoft": f"signed by {who}",
+            "other": f"signed by {who}, not a trusted publisher",
+            "unsigned": "unsigned",
+            "mismatch": f"signature by {who} doesn't match the file",
+            "fake": f"fake Microsoft signature ({who})",
+            "unverified": "signature could not be checked"}.get(st, st or "?")
+
+
+def annotate_signatures(rep: AutorunsReport, describe) -> None:
+    """Record who signed each existing target. `describe(path)` returns the
+    summary dict (see SignatureCheck.describe) or None for non-PE files. An
+    entry with an unsigned PE target gets the weak flag `unsigned_target`."""
+    cache: dict[Path, dict | None] = {}
+    for e in rep.entries:
+        unsigned = False
+        for t in e.targets:
+            if not t.exists or t.path is None:
+                continue
+            if t.path not in cache:
+                try:
+                    cache[t.path] = describe(t.path)
+                except OSError:
+                    cache[t.path] = None
+            t.signature = cache[t.path]
+            if t.signature and t.signature.get("status") in ("unsigned", "unverified"):
+                unsigned = True
+        if unsigned and "unsigned_target" not in e.flags:
+            e.flags.append("unsigned_target")
 
 
 def link(rep: AutorunsReport, results, quarantine_items: list[dict] | None = None) -> None:

@@ -89,7 +89,7 @@ Kept out of git on purpose: `.env` (keys and settings), `data/` (allowlist `.blo
 
 ### Autoruns
 
-`autoruns.py` reads Run keys, services, drivers, Winlogon, IFEO, AppInit, BootExecute, scheduled tasks (XML and TaskCache), Startup folders and Defender exclusions from the offline hives with regipy. Dirty hives get their transaction logs replayed into a temp copy first. Every entry records where it lives (hive, key, value, or task path) and is linked to the verdict of the file it launches.
+`autoruns.py` reads Run keys, services, drivers, Winlogon, IFEO, AppInit, BootExecute, scheduled tasks (XML and TaskCache), Startup folders and Defender exclusions from the offline hives with regipy. Dirty hives get their transaction logs replayed into a temp copy first. Every entry records where it lives (hive, key, value, or task path) and is linked to the verdict of the file it launches. `annotate_signatures` then asks the signature check who signed each target, so the report can show a Microsoft-signed program next to an unsigned one; an unsigned program in a user-writable folder makes the entry noteworthy.
 
 ### Remediation
 

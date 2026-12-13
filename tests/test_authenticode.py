@@ -378,3 +378,19 @@ def _real_check() -> SignatureCheck:
     if _REAL is None:
         _REAL = SignatureCheck(SAMPLES)
     return _REAL
+
+
+def test_describe(pki, tmp_path):
+    check = SignatureCheck(None, roots=pki["store"])
+    cert, key = leaf(pki)
+    good = sign_pe(build_pe(), cert, key, [pki["pca"]])
+    bad = bytearray(good)
+    bad[0x200] ^= 1
+    other, okey = leaf(pki, cn="Contoso Ltd", org="Contoso Ltd")
+    d = check.describe(write(tmp_path, "g.exe", good))
+    assert d["status"] == "microsoft" and d["signer"] == "Microsoft Windows" and "embedded" in d["how"]
+    assert check.describe(write(tmp_path, "b.exe", bytes(bad)))["status"] == "mismatch"
+    assert check.describe(write(tmp_path, "u.exe", build_pe()))["status"] == "unsigned"
+    o = check.describe(write(tmp_path, "o.exe", sign_pe(build_pe(), other, okey, [pki["pca"]])))
+    assert o["status"] == "other" and o["signer"] == "Contoso Ltd"
+    assert check.describe(write(tmp_path, "t.txt", b"hello")) is None

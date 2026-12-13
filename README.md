@@ -11,7 +11,7 @@ This is a personal project. I use it on my own machines, family machines and tes
 - Scans files with five checks: SHA-256 allowlists (NSRL and your own, as Bloom filters), an offline Authenticode signature check, YARA rules, a MalwareBazaar hash lookup, and TLSH fuzzy matching against known-bad samples.
 - Scans an offline Windows volume (`--windows`): refuses read-write mounts, skips pagefile/hiberfil and System Volume Information, never follows junctions, reports `C:\` paths.
 - Quarantines flagged files into an AES-256 encrypted zip before anything is deleted, and can restore them.
-- Reads what starts automatically from the offline registry hives, scheduled tasks and Startup folders (`--autoruns`), and links each entry to the verdict of the file it launches.
+- Reads what starts automatically from the offline registry hives, scheduled tasks and Startup folders (`--autoruns`), and links each entry to the verdict of the file it launches and who signed it. An unsigned program started from a user folder is listed even when no check flags it.
 - Removes that persistence offline (`remediate`): Run keys, scheduled tasks, services, Winlogon changes and Defender exclusions that cover flagged files. Every hive is backed up first and `remediate undo` puts it back byte for byte.
 - Writes one HTML report per cleanup, with a plain-language summary at the top for whoever owns the machine.
 
