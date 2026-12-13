@@ -394,3 +394,25 @@ def test_describe(pki, tmp_path):
     o = check.describe(write(tmp_path, "o.exe", sign_pe(build_pe(), other, okey, [pki["pca"]])))
     assert o["status"] == "other" and o["signer"] == "Contoso Ltd"
     assert check.describe(write(tmp_path, "t.txt", b"hello")) is None
+
+
+def test_huge_cert_table_claim_is_refused(pki, tmp_path):
+    pe = bytearray(build_pe())
+    secdir = A.pe_layout(pe).secdir_off
+    big = A.MAX_CERT_TABLE + 8
+    struct.pack_into("<II", pe, secdir, len(pe), big)
+    p = tmp_path / "a.exe"
+    with open(p, "wb") as fh:
+        fh.write(pe)
+        fh.truncate(len(pe) + big)          # sparse: claim is "inside" the file
+    with pytest.raises(A.FormatError, match="implausibly large"):
+        A.verify_file(p, roots=pki["store"])
+
+
+def test_file_digests_match_in_memory_digests(pki):
+    import io
+    cert, key = leaf(pki)
+    data = sign_pe(build_pe(bytes(range(256)) * 5000), cert, key, [pki["pca"]]) + b"tail" * 1000
+    layout = A.pe_layout(data)
+    assert A._file_digests(io.BytesIO(data), layout, len(data), chunk=4096) == \
+        A.authenticode_digests(data, layout)

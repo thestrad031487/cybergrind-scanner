@@ -51,6 +51,7 @@ cybergrind-scanner/
 │   │   ├── yara_check.py        YARA rules; rule metadata sets the verdict
 │   │   ├── hash_check.py        MalwareBazaar lookup by SHA-256 (needs CGSCAN_MB_KEY)
 │   │   └── fuzzy_check.py       TLSH similarity to known-bad samples
+│   ├── bigfile.py               bounded YARA pieces for large files; padding cut off programs
 │   ├── offline.py               Windows volume walk, C:\ paths, NTFS dirty-flag check
 │   ├── quarantine.py            encrypted archive; list, restore, remove
 │   ├── autoruns.py              what starts with Windows, from offline hives, tasks, Startup folders

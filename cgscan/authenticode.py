@@ -19,7 +19,6 @@ Only `cryptography` is needed, for X.509 parsing and signature maths.
 from __future__ import annotations
 
 import hashlib
-import mmap
 import os
 import struct
 import warnings
@@ -178,7 +177,13 @@ class PELayout:
     cert_size: int
 
 
-def pe_layout(data: bytes) -> PELayout:
+MAX_CERT_TABLE = 8 * 1024 * 1024   # real tables are a few KB; refuse silly sizes
+
+
+def pe_layout(data: bytes, size: int | None = None) -> PELayout:
+    """Locate the fields Authenticode skips. `data` must hold at least the
+    headers; `size` is the full file size if `data` is only the start."""
+    size = len(data) if size is None else size
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise FormatError("not a PE file")
     pe = struct.unpack_from("<I", data, 0x3C)[0]
@@ -198,8 +203,10 @@ def pe_layout(data: bytes) -> PELayout:
     cert_off, cert_size = struct.unpack_from("<II", data, secdir)
     if ndirs < 5 or cert_size == 0:
         cert_off = cert_size = 0
-    elif cert_off + cert_size > len(data) or cert_off < secdir + 8:
+    elif cert_off + cert_size > size or cert_off < secdir + 8:
         raise FormatError("certificate table points outside the file")
+    elif cert_size > MAX_CERT_TABLE:
+        raise FormatError("certificate table is implausibly large")
     return PELayout(opt + 64, secdir, cert_off, cert_size)
 
 
@@ -220,8 +227,31 @@ def authenticode_digests(data: bytes, layout: PELayout,
     return {a: h.digest() for a, h in hs.items()}
 
 
+def _file_digests(fh, layout: PELayout, size: int,
+                  algos=("sha1", "sha256"), chunk: int = 1 << 20) -> dict[str, bytes]:
+    """authenticode_digests, reading the file in chunks."""
+    hs = {a: hashlib.new(a) for a in algos}
+    end = layout.cert_off if layout.cert_size else size
+    spans = [(0, layout.checksum_off), (layout.checksum_off + 4, layout.secdir_off),
+             (layout.secdir_off + 8, end)]
+    if layout.cert_size:
+        spans.append((layout.cert_off + layout.cert_size, size))
+    for a, b in spans:
+        fh.seek(a)
+        left = b - a
+        while left > 0:
+            block = fh.read(min(chunk, left))
+            if not block:
+                raise FormatError("file shrank while reading")
+            left -= len(block)
+            for h in hs.values():
+                h.update(block)
+    return {a: h.digest() for a, h in hs.items()}
+
+
 def embedded_signatures(data: bytes, layout: PELayout) -> list[bytes]:
     """PKCS#7 blobs from the WIN_CERTIFICATE entries (type 2 = PKCS#7)."""
+    """WIN_CERTIFICATE entries in data[cert_off:cert_off + cert_size]."""
     out, pos, end = [], layout.cert_off, layout.cert_off + layout.cert_size
     while pos + 8 <= end:
         length, rev, ctype = struct.unpack_from("<IHH", data, pos)
@@ -574,12 +604,16 @@ def verify_file(path: Path, catalogs: "CatalogIndex | None" = None,
                 roots: RootStore | None = None) -> SigResult:
     roots = roots or default_roots()
     with open(path, "rb") as fh:
-        if os.fstat(fh.fileno()).st_size < 0x40:
-            raise FormatError("not a PE file")
-        with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            layout = pe_layout(data)
-            digests = authenticode_digests(data, layout)
-            blobs = embedded_signatures(data, layout)
+        size = os.fstat(fh.fileno()).st_size
+        head = fh.read(64 * 1024)
+        layout = pe_layout(head, size)
+        digests = _file_digests(fh, layout, size)
+        blobs = []
+        if layout.cert_size:
+            fh.seek(layout.cert_off)
+            table = fh.read(layout.cert_size)
+            shifted = PELayout(layout.checksum_off, layout.secdir_off, 0, len(table))
+            blobs = embedded_signatures(table, shifted)
     result = SigResult("unsigned")
     if blobs:
         # Only the primary signature. Nested (dual) signatures aren't followed.

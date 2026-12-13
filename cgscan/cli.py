@@ -10,6 +10,7 @@ from cgscan.checks.fuzzy_check import FuzzyCheck
 from cgscan.checks.allowlist_check import AllowlistCheck
 from cgscan.offline import (DEFAULT_MAX_MB, is_readonly_mount, to_windows_path,
                             volume_state, walk_windows_volume)
+from cgscan import bigfile
 from cgscan import quarantine as qt
 from cgscan import autoruns as ar
 
@@ -138,6 +139,7 @@ def build_report(target, results: list[ScanResult], include_clean: bool,
             "files": len(results),
             **counts,
             "with_errors": sum(1 for r in results if r.errors),
+            "partial": sum(1 for r in results if any(p.name == "scan:partial" for p in r.properties)),
             "skipped": skipped,
         },
         "results": [result_to_dict(r, win_root, drive) for r in shown],
@@ -184,6 +186,11 @@ def main(argv=None):
     ap.add_argument("--files-from", metavar="FILE",
                     help="scan the newline-separated paths in FILE ('-' for stdin) instead of a target")
     ap.add_argument("--rules", type=Path, default=Path(__file__).parent.parent / "rules")
+    ap.add_argument("--big-file", type=int, metavar="MB",
+                    help=f"files larger than MB get hashed and signature-checked in full, "
+                         f"YARA on their first and last {bigfile.CHUNK_MB} MB (or the program "
+                         f"without appended data), no TLSH (default {bigfile.BIG_FILE_MB}, "
+                         "or CGSCAN_BIG_FILE_MB; 0 = scan everything whole)")
     ap.add_argument("--json", action="store_true", help="print a JSON report to stdout")
     ap.add_argument("--all", action="store_true", help="include clean files in JSON output")
     ap.add_argument("--case", type=Path, metavar="DIR",
@@ -197,7 +204,8 @@ def main(argv=None):
     win.add_argument("--drive", default="C:", help="drive letter used in reported paths (default C:)")
     win.add_argument("--max-size", type=int, metavar="MB",
                      help=f"skip files larger than MB (default {DEFAULT_MAX_MB} with "
-                          "--windows, no limit otherwise; 0 = no limit)")
+                          "--windows, no limit otherwise; 0 = no limit). Files over "
+                          "--big-file are scanned in bounded pieces, not skipped")
     win.add_argument("--allow-rw", action="store_true",
                      help="scan a --windows target even if it is mounted read-write")
     win.add_argument("--autoruns", action="store_true",
@@ -310,8 +318,10 @@ def main(argv=None):
         except qt.QuarantineError as e:
             return _fatal(str(e), label, args.json, started)
     try:
+        big = (args.big_file * bigfile.MB if args.big_file is not None
+               else bigfile.big_file_bytes())
         checks = [AllowlistCheck(), *_signature_check(win_root),
-                  YaraCheck(args.rules), HashCheck(), FuzzyCheck()]
+                  YaraCheck(args.rules, big_bytes=big), HashCheck(), FuzzyCheck(big_bytes=big)]
     except Exception as e:
         return _fatal(f"failed to initialise checks: {e}", label, args.json, started)
 
@@ -378,6 +388,9 @@ def main(argv=None):
     extra = f", {skipped} skipped" if skipped else ""
     if skipped_reasons:
         extra += " (" + ", ".join(f"{k} {v}" for k, v in sorted(skipped_reasons.items())) + ")"
+    partial = sum(1 for r in results if any(p.name == "scan:partial" for p in r.properties))
+    if partial:
+        extra += f", {partial} large file(s) only partly searched by YARA"
     if autoruns is not None:
         _print_autoruns(autoruns)
     if qrep is not None:

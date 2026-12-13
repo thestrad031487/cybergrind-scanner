@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import tlsh
+from cgscan import bigfile
 from cgscan.core import Property, Verdict
 from cgscan.checks import Check
 
@@ -23,7 +24,10 @@ class FuzzyCheck(Check):
     known_bad file: one entry per line, 'TLSH_DIGEST  label' (label optional)."""
     name = "fuzzy"
 
-    def __init__(self, known_bad: Path | None = None, threshold: int | None = None):
+    def __init__(self, known_bad: Path | None = None, threshold: int | None = None,
+                 big_bytes: int | None = None):
+        # TLSH reads the whole file into memory, so big files are skipped.
+        self.big_bytes = bigfile.big_file_bytes() if big_bytes is None else big_bytes
         self.threshold = threshold if threshold is not None else int(
             os.environ.get("CGSCAN_TLSH_THRESHOLD", DEFAULT_THRESHOLD))
         self.known: list[tuple[str, str]] = []
@@ -40,6 +44,8 @@ class FuzzyCheck(Check):
         if not self.known:
             return []
         try:
+            if self.big_bytes and path.stat().st_size > self.big_bytes:
+                return []
             h = tlsh_of(path)
         except Exception:
             return []

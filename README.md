@@ -126,7 +126,7 @@ It prints a one-time link to a page on 127.0.0.1 (nothing else can reach it; use
 
 - The signature check only trusts Microsoft. Other vendors' software is still only cleared by an allowlist, and NSRL RDS 2026.03 covered about 44% of the files on a September 2026 Windows 11 build. Revocation isn't checked, and nested (dual) signatures aren't followed.
 - AppInit_DLLs and BootExecute changes are reported but left for a person. WMI subscriptions, COM hijacks and browser extensions aren't covered.
-- Files over 200 MB are skipped in `--windows` mode by default (`--max-size`).
+- Files over 200 MB (`--big-file`) are hashed and signature-checked in full, but YARA only searches their first and last 64 MB, or a Windows program without whatever was appended to it, and TLSH skips them. They're marked `scan:partial` and counted in the summary. In `--windows` mode files over 4 GB are skipped and counted (`--max-size`).
 - Scans use one core.
 - It's an offline cleaner. It does nothing for a running system beyond scanning files.
 

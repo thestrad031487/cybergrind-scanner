@@ -27,7 +27,10 @@ SKIP_ROOT_FILES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.lo
 # Folder names skipped anywhere in the tree. Compared case-insensitively.
 SKIP_DIRS = {"system volume information"}
 
-DEFAULT_MAX_MB = 200
+# Hard cap for --windows walks. Files between the big-file threshold
+# (bigfile.BIG_FILE_MB) and this are scanned in bounded pieces; only files
+# over it are skipped, and those are counted as too_large.
+DEFAULT_MAX_MB = 4096
 
 
 @dataclass

@@ -63,7 +63,8 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 - A catalog only counts if Microsoft signed it, so dropping a `.cat` file into CatRoot gets an attacker nothing.
 - A scan where any check errored reports exit code 2, not 0.
 - The scanner doesn't act on matches inside system databases or shell history (registry hives, PSReadLine history, Windows Search index, System32). Those almost always contain the string, not the program, and deleting them breaks Windows.
-- Files over the size limit are skipped and counted, not silently ignored. Padding a file past the limit is a known evasion trick; see Limits.
+- Padding a file past a size limit is a known evasion trick, so big files aren't skipped. Above 200 MB, YARA searches the start and end of the file, or, for a Windows program, the program with its appended padding cut off, so rules with a `filesize` condition see its real size. Those results are marked `scan:partial`. Only files over the hard cap (4 GB in `--windows` mode) are skipped, and they're counted.
+- Reading a file never loads it whole into memory: hashes and signatures are read in 1 MB chunks, YARA gets one piece of at most 64 MB at a time, and a certificate table claiming more than 8 MB is refused.
 
 ### Archives
 
@@ -88,5 +89,5 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 ## Known gaps
 
 - The signature check doesn't check revocation, doesn't follow nested (dual) signatures, and trusts no publisher except Microsoft.
-- Files over 200 MB are skipped in `--windows` mode by default.
+- YARA doesn't search the middle of files over 200 MB, except for Windows programs, where the whole program is searched and only appended data is left out. Files over 4 GB are skipped in `--windows` mode.
 - regipy's transaction-log replay leaves a stale header checksum; the tool fixes it before hivex sees the file. If regipy fixes this upstream the workaround is harmless.

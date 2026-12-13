@@ -56,6 +56,12 @@ def test_max_size(tmp_path):
     assert w.skipped_reasons == {"too_large": 1}
 
 
+def test_default_hard_cap_is_well_above_the_big_file_threshold():
+    from cgscan import bigfile
+    from cgscan.offline import DEFAULT_MAX_MB
+    assert DEFAULT_MAX_MB >= 4096 > bigfile.BIG_FILE_MB
+
+
 def test_to_windows_path(tmp_path):
     p = tmp_path / "Users" / "bob" / "x.exe"
     assert to_windows_path(tmp_path, p) == r"C:\Users\bob\x.exe"
