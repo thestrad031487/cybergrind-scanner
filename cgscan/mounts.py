@@ -131,7 +131,7 @@ def mount(device: str, at: Path, rw: bool = False) -> dict:
     if r.returncode:
         why = vm._clean(" ".join(r.stderr.split())).rstrip(".") or f"mount exited with {r.returncode}"
         if "unknown filesystem type" in why:
-            why += ". This kernel has no ntfs3 driver (Linux 5.15 or newer has it)"
+            why += ". This kernel has no ntfs3 driver. It came with Linux 5.15, but some newer kernels leave it out"
         raise MountError(why)
 
     st = volume_state(at)

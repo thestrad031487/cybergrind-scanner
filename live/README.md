@@ -17,7 +17,7 @@ git clone https://github.com/thestrad031487/cybergrind-scanner
 sudo cybergrind-scanner/live/build.sh cgscan-live.img
 ```
 
-This also writes `cgscan-live.img.sha256`. The image contains no keys, no allowlists and no third-party rules. `/etc/cgscan-build` inside it lists every package version. It's a snapshot: rebuild it now and then to pick up security fixes.
+This also writes `cgscan-live.img.sha256`. The image contains no keys, no allowlists and no third-party rules. `/etc/cgscan-build` inside it lists every package version. It's a snapshot: rebuild it now and then to pick up security fixes. It uses Debian's standard kernel, because the backports kernel no longer includes ntfs3.
 
 ## Write the stick
 

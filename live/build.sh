@@ -13,7 +13,9 @@ MIRROR=${MIRROR:-http://deb.debian.org/debian}
 SECURITY=${SECURITY-http://security.debian.org/debian-security}
 COMPONENTS="${COMPONENTS:-main}"
 KERNEL=${KERNEL:-linux-image-amd64}
-KERNEL_SUITE=${KERNEL_SUITE-$SUITE-backports}   # newer ntfs3; set it empty for the stock kernel
+# The standard kernel, not the one from backports: that one has no ntfs3 since
+# 7.1.7 (Debian bug 1145141). Its new "ntfs" driver hasn't been tested here.
+KERNEL_SUITE=${KERNEL_SUITE:-}
 EXTRA_CMDLINE=${EXTRA_CMDLINE:-}
 EXTRA_ROOTFS=${EXTRA_ROOTFS:-}                  # a folder copied over the system, for testing
 
@@ -80,7 +82,9 @@ chmod 440 "$R/etc/sudoers.d/cgscan"
 # shellcheck disable=SC2086
 if [ -n "$KERNEL_SUITE" ]; then add -t "$KERNEL_SUITE" $KERNEL; else add $KERNEL; fi
 KVER=$(find "$R/lib/modules" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -V | tail -n 1)
-[ -n "$(find "$R/lib/modules/$KVER" -name 'ntfs3.ko*')" ] || die "kernel $KVER has no ntfs3 driver"
+[ -n "$(find "$R/lib/modules/$KVER" -name 'ntfs3.ko*')" ] || die "kernel $KVER has no ntfs3 driver: $(grep -h "^CONFIG_NTFS" "$R/boot/config-$KVER" | xargs)"
+
+echo "kernel $KVER: $(grep -h "^CONFIG_NTFS" "$R/boot/config-$KVER" | xargs)"
 
 say "scanner ($COMMIT)"
 mkdir -p "$R/opt/cgscan"
