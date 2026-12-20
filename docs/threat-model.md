@@ -51,6 +51,7 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 ### Making Windows unbootable or losing data
 
 - Nothing is written to a read-only mount, a hibernated volume, or an NTFS volume marked dirty. If the dirty flag can't be read, the tool refuses unless the operator passes `--skip-volume-check`.
+- `volumes mount` is read-only by default and refuses `--rw` for a volume that is dirty, hibernated or unreadable. It never forces a mount and never falls back to ntfs-3g. Volumes are mounted `nosuid,nodev,noexec`, readable only by the operator.
 - Hives are edited on a copy after replaying their transaction logs, re-verified by a second parser, and written back in place so the file keeps its NTFS permissions. Stale logs are emptied so Windows can't replay them over the edit.
 - Originals of every hive, log and deleted file go into an encrypted archive that is read back and hash-checked before the first write. `remediate undo` restores them byte for byte, and refuses if Windows has changed the hives since.
 - Quarantine copies first and deletes later, in a separate step, and only if the file on disk still has the hash that was quarantined.

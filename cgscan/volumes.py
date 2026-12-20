@@ -2,8 +2,9 @@
 
 For a PC booted from a Linux USB. Lists NTFS and BitLocker partitions, which
 one holds Windows, and whether it can be cleaned now or only scanned (dirty or
-hibernated). Nothing is mounted or written: partitions are opened read-only
-and read with cgscan.ntfs.
+hibernated). Nothing is mounted or written here: partitions are opened
+read-only and read with cgscan.ntfs. `volumes mount` and `volumes unmount` are
+in cgscan.mounts.
 """
 from __future__ import annotations
 
@@ -185,8 +186,8 @@ def print_text(vols: list[dict], unreadable: list[dict]) -> None:
         if v["mounted"]:
             print(f"    mounted at {_clean(', '.join(v['mounted']))}")
         elif v["windows"]:
-            print(f"    to scan:  sudo mkdir -p /mnt/win && "
-                  f"sudo mount -t ntfs3 -o ro {shlex.quote(v['device'])} /mnt/win")
+            print(f"    to scan:  sudo {shlex.quote(sys.executable)} -m cgscan.cli "
+                  f"volumes mount {shlex.quote(v['device'])}")
     if not vols:
         print("No NTFS or BitLocker partitions found.")
     for u in unreadable:
@@ -196,11 +197,15 @@ def print_text(vols: list[dict], unreadable: list[dict]) -> None:
 
 
 def cli_main(argv: list[str]) -> int:
+    if argv and argv[0] in ("mount", "unmount"):
+        from cgscan import mounts
+        return mounts.cli_main(argv)
     ap = argparse.ArgumentParser(
         prog="cgscan volumes",
         description="List NTFS and BitLocker partitions, which one holds Windows, and whether it "
                     "was shut down cleanly. Read-only: nothing is mounted or changed. Needs root "
-                    "to read partitions. Exit codes: 0 all read, 2 something couldn't be read.")
+                    "to read partitions. Exit codes: 0 all read, 2 something couldn't be read. "
+                    "See also `volumes mount --help` and `volumes unmount --help`.")
     ap.add_argument("device", nargs="*",
                     help="only look at these partitions or partition images (default: all)")
     ap.add_argument("--json", action="store_true", help="print JSON")

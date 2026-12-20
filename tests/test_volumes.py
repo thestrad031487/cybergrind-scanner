@@ -258,7 +258,7 @@ def test_cli(tmp_path, capsys):
     assert vm.cli_main([str(img)]) == 0
     out = capsys.readouterr().out
     assert out.startswith("[Windows]") and "\x1b" not in out, "labels can't send escape codes"
-    assert f"mount -t ntfs3 -o ro '{img}' /mnt/win" in out
+    assert f"volumes mount '{img}'" in out
     assert vm.cli_main([str(img), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["volumes"][0]["status"] == "ready"
     assert vm.cli_main([str(tmp_path / "missing"), "--json"]) == 2

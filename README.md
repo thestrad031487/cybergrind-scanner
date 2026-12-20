@@ -84,21 +84,24 @@ Boot the machine from a Linux USB, or attach its disk to a Linux box or VM. Use 
    sudo .venv/bin/python -m cgscan.cli volumes
    ```
 
-   It lists NTFS and BitLocker partitions, says which one holds Windows, and whether Windows was shut down cleanly (can be cleaned) or left hibernated or dirty (scan only for now). It mounts and changes nothing, and prints the read-only mount command for step 2.
+   It lists NTFS and BitLocker partitions, says which one holds Windows, and whether Windows was shut down cleanly (can be cleaned) or left hibernated or dirty (scan only for now). It mounts and changes nothing.
 
 2. Mount Windows read-only and look first.
 
    ```sh
-   sudo mount -t ntfs3 -o ro /dev/sdX3 /mnt/win
+   sudo .venv/bin/python -m cgscan.cli volumes mount
    .venv/bin/python -m cgscan.cli /mnt/win --windows --autoruns --case ~/cases/laptop1
    ```
 
    `--autoruns-only` instead of `--autoruns` scans just the files that start automatically: seconds instead of the 20+ minutes a full Windows 11 disk takes.
 
-3. Remount read-write. If ntfs3 refuses because the volume is dirty, boot Windows, let it check the disk (`chkdsk C: /f`, or one restart), shut down fully and try again. Don't force it.
+   `volumes mount` picks the Windows partition if there's only one; otherwise name it (`volumes mount /dev/sdX3`). It uses `/mnt/win` unless you pass `--at DIR`.
+
+3. Remount read-write. The tool refuses if Windows wasn't shut down cleanly. In that case boot Windows, let it check the disk (`chkdsk C: /f`, or one restart), run `shutdown /s /t 0` and try again. Don't force it.
 
    ```sh
-   sudo umount /mnt/win && sudo mount -t ntfs3 /dev/sdX3 /mnt/win
+   sudo .venv/bin/python -m cgscan.cli volumes unmount
+   sudo .venv/bin/python -m cgscan.cli volumes mount --rw
    ```
 
 4. Quarantine, remove the persistence, then delete the files, in that order. Remediation needs the files still in place to link them to their startup entries.
@@ -112,10 +115,11 @@ Boot the machine from a Linux USB, or attach its disk to a Linux box or VM. Use 
 
    Each destructive step shows its plan and asks you to type a confirmation word.
 
-5. Build the report and boot Windows.
+5. Build the report, unmount and boot Windows.
 
    ```sh
    .venv/bin/python -m cgscan.cli report ~/cases/laptop1
+   sudo .venv/bin/python -m cgscan.cli volumes unmount
    ```
 
 If Windows doesn't come up right, mount the disk again and run `remediate undo ~/cases/laptop1/remediation/cgr-*.zip`. It refuses if Windows has changed the hives since, unless you pass `--force`.

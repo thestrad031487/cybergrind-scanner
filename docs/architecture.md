@@ -54,6 +54,7 @@ cybergrind-scanner/
 │   ├── bigfile.py               bounded YARA pieces for large files; padding cut off programs
 │   ├── ntfs.py                  small read-only NTFS reader for unmounted partitions
 │   ├── volumes.py               finds the Windows partition; clean, dirty, hibernated or locked
+│   ├── mounts.py                volumes mount / unmount: ntfs3, read-only unless asked
 │   ├── offline.py               Windows volume walk, C:\ paths, volume state check
 │   ├── quarantine.py            encrypted archive; list, restore, remove
 │   ├── autoruns.py              what starts with Windows, from offline hives, tasks, Startup folders
@@ -87,6 +88,8 @@ Kept out of git on purpose: `.env` (keys and settings), `data/` (allowlist `.blo
 `offline.py` walks a mounted Windows volume without following junctions, skips pagefile, hiberfil and System Volume Information, and turns Linux paths into `C:\` paths for reports. `volume_state()` decides whether the NTFS volume is safe to write: a read-write ntfs3 mount without `force` is clean by construction (ntfs3 refuses dirty volumes); otherwise it reads the dirty bit from `$Volume` and checks that the journal (`$LogFile`) was closed, both straight off the device. After a power cut often only the journal shows it.
 
 `volumes.py` answers the same question before anything is mounted. It goes through the block devices in `/sys/class/block` and uses `ntfs.py` to look for `Windows\System32\config\SOFTWARE`, the dirty bit, an open journal and a hibernation image in `hiberfil.sys`. `ntfs.py` opens devices read-only and has no write code. It only reports: the checks that guard writes run again on the mounted volume.
+
+`mounts.py` is the only module that mounts anything, and only from the command line. It reads the partition again right before mounting, allows read-write only if it was closed cleanly and isn't hibernated, always uses ntfs3, and undoes the mount if the result isn't what was asked for. The web UI can't reach it.
 
 ### Quarantine
 
