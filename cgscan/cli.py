@@ -222,6 +222,9 @@ def main(argv=None):
     if argv and argv[0] == "serve":
         from cgscan import web
         return web.cli_main(argv[1:])
+    if argv and argv[0] == "volumes":
+        from cgscan import volumes
+        return volumes.cli_main(argv[1:])
     ap = argparse.ArgumentParser(prog="cgscan", description="CyberGrind property-based scanner")
     ap.add_argument("target", type=Path, nargs="?", help="file or directory to scan")
     ap.add_argument("--files-from", metavar="FILE",

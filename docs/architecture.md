@@ -52,7 +52,9 @@ cybergrind-scanner/
 │   │   ├── hash_check.py        MalwareBazaar lookup by SHA-256 (needs CGSCAN_MB_KEY)
 │   │   └── fuzzy_check.py       TLSH similarity to known-bad samples
 │   ├── bigfile.py               bounded YARA pieces for large files; padding cut off programs
-│   ├── offline.py               Windows volume walk, C:\ paths, NTFS dirty-flag check
+│   ├── ntfs.py                  small read-only NTFS reader for unmounted partitions
+│   ├── volumes.py               finds the Windows partition; clean, dirty, hibernated or locked
+│   ├── offline.py               Windows volume walk, C:\ paths, volume state check
 │   ├── quarantine.py            encrypted archive; list, restore, remove
 │   ├── autoruns.py              what starts with Windows, from offline hives, tasks, Startup folders
 │   ├── remediate.py             removes that persistence with hivex; backup, plan fingerprint, undo
@@ -82,7 +84,9 @@ Kept out of git on purpose: `.env` (keys and settings), `data/` (allowlist `.blo
 
 ### Offline Windows volumes
 
-`offline.py` walks a mounted Windows volume without following junctions, skips pagefile, hiberfil and System Volume Information, and turns Linux paths into `C:\` paths for reports. `volume_state()` decides whether the NTFS volume is safe to write: a read-write ntfs3 mount without `force` is clean by construction (ntfs3 refuses dirty volumes); otherwise it reads the dirty bit from `$Volume` on the device.
+`offline.py` walks a mounted Windows volume without following junctions, skips pagefile, hiberfil and System Volume Information, and turns Linux paths into `C:\` paths for reports. `volume_state()` decides whether the NTFS volume is safe to write: a read-write ntfs3 mount without `force` is clean by construction (ntfs3 refuses dirty volumes); otherwise it reads the dirty bit from `$Volume` and checks that the journal (`$LogFile`) was closed, both straight off the device. After a power cut often only the journal shows it.
+
+`volumes.py` answers the same question before anything is mounted. It goes through the block devices in `/sys/class/block` and uses `ntfs.py` to look for `Windows\System32\config\SOFTWARE`, the dirty bit, an open journal and a hibernation image in `hiberfil.sys`. `ntfs.py` opens devices read-only and has no write code. It only reports: the checks that guard writes run again on the mounted volume.
 
 ### Quarantine
 

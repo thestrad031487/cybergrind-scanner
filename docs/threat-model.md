@@ -32,7 +32,7 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 - Registry hives are parsed with regipy, which is pure Python, so a malformed hive raises an exception instead of corrupting memory. Each key is read inside its own error handler, so one bad key doesn't stop the rest.
 - Task XML goes through defusedxml with DTDs refused, which blocks entity-expansion and external-entity tricks. Files over 4 MB are skipped.
 - `.lnk` files are parsed only if LnkParse3 is installed, capped at 1 MB, and any failure is reported rather than trusted.
-- The NTFS dirty-flag reader checks the boot sector signature, sanity-checks the geometry and applies MFT fixups. A torn or forged record fails with an error instead of a guess.
+- The NTFS reader behind `volumes` and the dirty-flag check is pure Python and opens devices read-only. It checks the boot sector signature and geometry, applies record fixups, and limits every loop and allocation. A torn or forged structure fails with an error instead of a guess, and a volume whose state can't be read is never reported as safe to clean.
 - YARA and TLSH run inside their own libraries. YARA is C code and is the most exposed component here: keep yara-python current.
 - hivex (C) only ever opens a copy that regipy has already parsed and verified, never the original from the disk.
 - Code signatures and catalogs go through a small DER parser that checks every length against its parent; certificates are parsed by `cryptography`. Any exception while reading a file's signature marks it unverified instead of stopping the scan. A fuzz run over 9,000 corrupted signed files found nothing that got past that.
@@ -88,6 +88,7 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 
 ## Known gaps
 
+- If an unclean volume is mounted read-write with ntfs-3g, the driver resets the journal before this tool runs, so the volume looks clean. Run `volumes` before mounting, and use ntfs3.
 - The signature check doesn't check revocation, doesn't follow nested (dual) signatures, and trusts no publisher except Microsoft.
 - YARA doesn't search the middle of files over 200 MB, except for Windows programs, where the whole program is searched and only appended data is left out. Files over 4 GB are skipped in `--windows` mode.
 - regipy's transaction-log replay leaves a stale header checksum; the tool fixes it before hivex sees the file. If regipy fixes this upstream the workaround is harmless.

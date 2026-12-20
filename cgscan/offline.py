@@ -18,9 +18,10 @@ device) looks like scanning any directory, with a few differences:
 from __future__ import annotations
 import os
 import re
-import struct
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
+
+from cgscan.ntfs import NtfsReader, VolumeError
 
 # Root-level files that are memory/swap images, not things malware lives in.
 SKIP_ROOT_FILES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log.tmp"}
@@ -107,13 +108,7 @@ def to_windows_path(root: Path, p: Path, drive: str = "C:") -> str:
 # the journal) and mounts anyway, and both are silent on read-only mounts.
 # So before anything writes (quarantine remove, remediate), check.
 
-NTFS_VOLUME_DIRTY = 0x0001
 NTFS_FSTYPES = {"ntfs3", "ntfs", "fuseblk"}  # fuseblk: ntfs-3g
-_VOLUME_INFORMATION = 0x70
-
-
-class VolumeError(Exception):
-    pass
 
 
 def _unescape_mountinfo(s: str) -> str:
@@ -145,44 +140,10 @@ def mount_for(path: Path, mountinfo: str | None = None) -> dict | None:
 
 
 def read_ntfs_dirty(device: str | Path) -> bool:
-    """The dirty bit from $Volume's $VOLUME_INFORMATION, read straight off
-    the device or image. Raises VolumeError if it isn't readable NTFS."""
-    with open(device, "rb") as f:
-        boot = f.read(512)
-        if boot[3:11] != b"NTFS    ":
-            raise VolumeError("not an NTFS boot sector")
-        bps = struct.unpack_from("<H", boot, 0x0B)[0]
-        spc = boot[0x0D]
-        spc = 1 << (256 - spc) if spc > 0x80 else spc
-        cluster = bps * spc
-        mft_lcn = struct.unpack_from("<Q", boot, 0x30)[0]
-        cpr = struct.unpack_from("<b", boot, 0x40)[0]
-        rec_size = 1 << -cpr if cpr < 0 else cpr * cluster
-        if not (512 <= rec_size <= 65536 and cluster and bps):
-            raise VolumeError("implausible NTFS geometry")
-        # $Volume is MFT record 3; the first records are always contiguous.
-        f.seek(mft_lcn * cluster + 3 * rec_size)
-        rec = bytearray(f.read(rec_size))
-    if rec[:4] != b"FILE":
-        raise VolumeError("$Volume MFT record not found")
-    usa_off, usa_cnt = struct.unpack_from("<HH", rec, 4)
-    usn = rec[usa_off:usa_off + 2]
-    for i in range(1, usa_cnt):
-        end = i * 512 - 2
-        if end + 2 > len(rec) or rec[end:end + 2] != usn:
-            raise VolumeError("MFT record fixup mismatch (torn write?)")
-        rec[end:end + 2] = rec[usa_off + 2 * i:usa_off + 2 * i + 2]
-    off = struct.unpack_from("<H", rec, 0x14)[0]
-    while off + 8 <= len(rec):
-        atype, alen = struct.unpack_from("<II", rec, off)
-        if atype == 0xFFFFFFFF or alen == 0:
-            break
-        if atype == _VOLUME_INFORMATION and rec[off + 8] == 0:  # resident
-            coff = struct.unpack_from("<H", rec, off + 0x14)[0]
-            flags = struct.unpack_from("<H", rec, off + coff + 0x0A)[0]
-            return bool(flags & NTFS_VOLUME_DIRTY)
-        off += alen
-    raise VolumeError("$VOLUME_INFORMATION not found")
+    """True if the volume wasn't closed cleanly: dirty bit set or journal left
+    open. Read straight off the device or image. Raises VolumeError if it isn't readable NTFS."""
+    with NtfsReader(device) as v:
+        return v.dirty()
 
 
 def volume_state(path: Path, mountinfo: str | None = None) -> dict:

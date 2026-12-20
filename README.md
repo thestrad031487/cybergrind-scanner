@@ -18,7 +18,7 @@ This is a personal project. I use it on my own machines, family machines and tes
 ## Safety notes
 
 - The tool never edits a registry hive where it lies. It copies the hive out, replays its transaction logs if Windows didn't close it cleanly, edits the copy with hivex, re-reads the result with a second parser (regipy), backs up the original, and only then writes it back in place.
-- It refuses to write to an NTFS volume that Windows marked dirty. ntfs3 refuses those read-write mounts on its own; ntfs-3g mounts them anyway, which is why the tool checks the flag itself.
+- It refuses to write to an NTFS volume that Windows marked dirty. ntfs3 refuses those read-write mounts on its own; ntfs-3g mounts them anyway, which is why the tool checks the dirty flag and the journal itself. Use ntfs3 for read-write mounts: ntfs-3g resets an open journal as it mounts, and after that nothing can tell it was open.
 - It refuses hibernated volumes (Fast Startup). Windows would resume from memory and undo the changes.
 - It only acts on autoruns whose target file was rated Malware (Suspicious is opt-in). It never touches registry hives, shell history, the Windows Search index or System32 when quarantining, because a match inside those is almost always a string, not a dropped binary.
 - An allowlist hit can lower a weak verdict to Clean but can never hide Malware. NSRL includes offensive tools and even the EICAR test file.
@@ -78,7 +78,15 @@ Exit codes: 0 clean, 10 PUP, 20 suspicious, 30 malware, 2 error. A scan where ev
 
 Boot the machine from a Linux USB, or attach its disk to a Linux box or VM. Use a case folder per machine; it ends up holding the scan records, the encrypted backups and the report.
 
-1. Mount Windows read-only and look first.
+1. Find the Windows partition.
+
+   ```sh
+   sudo .venv/bin/python -m cgscan.cli volumes
+   ```
+
+   It lists NTFS and BitLocker partitions, says which one holds Windows, and whether Windows was shut down cleanly (can be cleaned) or left hibernated or dirty (scan only for now). It mounts and changes nothing, and prints the read-only mount command for step 2.
+
+2. Mount Windows read-only and look first.
 
    ```sh
    sudo mount -t ntfs3 -o ro /dev/sdX3 /mnt/win
@@ -87,13 +95,13 @@ Boot the machine from a Linux USB, or attach its disk to a Linux box or VM. Use 
 
    `--autoruns-only` instead of `--autoruns` scans just the files that start automatically: seconds instead of the 20+ minutes a full Windows 11 disk takes.
 
-2. Remount read-write. If ntfs3 refuses because the volume is dirty, boot Windows, let it check the disk (`chkdsk C: /f`, or one restart), shut down fully and try again. Don't force it.
+3. Remount read-write. If ntfs3 refuses because the volume is dirty, boot Windows, let it check the disk (`chkdsk C: /f`, or one restart), shut down fully and try again. Don't force it.
 
    ```sh
    sudo umount /mnt/win && sudo mount -t ntfs3 /dev/sdX3 /mnt/win
    ```
 
-3. Quarantine, remove the persistence, then delete the files, in that order. Remediation needs the files still in place to link them to their startup entries.
+4. Quarantine, remove the persistence, then delete the files, in that order. Remediation needs the files still in place to link them to their startup entries.
 
    ```sh
    .venv/bin/python -m cgscan.cli /mnt/win --windows --allow-rw --autoruns-only --quarantine --case ~/cases/laptop1
@@ -104,7 +112,7 @@ Boot the machine from a Linux USB, or attach its disk to a Linux box or VM. Use 
 
    Each destructive step shows its plan and asks you to type a confirmation word.
 
-4. Build the report and boot Windows.
+5. Build the report and boot Windows.
 
    ```sh
    .venv/bin/python -m cgscan.cli report ~/cases/laptop1
