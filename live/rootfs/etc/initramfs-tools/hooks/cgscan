@@ -1,0 +1,6 @@
+#!/bin/sh
+[ "$1" = prereqs ] && exit 0
+. /usr/share/initramfs-tools/hook-functions
+for m in loop squashfs overlay vfat nls_cp437 nls_iso8859-1 nls_ascii nls_utf8 usb-storage uas; do
+	manual_add_modules "$m"
+done

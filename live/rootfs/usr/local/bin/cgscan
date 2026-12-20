@@ -1,0 +1,10 @@
+#!/bin/sh
+# The scanner. Same as `python -m cgscan.cli` in the repo.
+if ! mountpoint -q /cases; then
+	case "${1:-}" in
+		volumes|""|-h|--help) ;;
+		*) echo "note: the case partition is locked, so there are no allowlists or extra rules" \
+		        "and nowhere safe to save results. Run: sudo cgscan-unlock" >&2 ;;
+	esac
+fi
+exec /opt/cgscan/.venv/bin/python -m cgscan.cli "$@"

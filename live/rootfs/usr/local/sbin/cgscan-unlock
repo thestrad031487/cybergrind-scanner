@@ -1,0 +1,13 @@
+#!/bin/sh
+# Unlock the encrypted case partition of the stick we booted from.
+# Only looks on that stick: a partition with the same name on the PC is ignored.
+set -eu
+[ "$(id -u)" = 0 ] || { echo "run this with sudo" >&2; exit 2; }
+if mountpoint -q /cases; then echo "already unlocked: /cases"; exit 0; fi
+medium=$(findmnt -nro SOURCE /run/cgscan/medium)
+disk=$(lsblk -dnro PKNAME "$medium")
+part=$(lsblk -nrpo NAME,PARTLABEL "/dev/$disk" | awk '$2 == "CGSCAN_CASES" {print $1; exit}')
+[ -n "$part" ] || { echo "this stick has no case partition (see live/README.md)" >&2; exit 2; }
+[ -e /dev/mapper/cgscan-cases ] || cryptsetup open --type luks2 "$part" cgscan-cases
+mount -t ext4 -o nosuid,nodev,noexec /dev/mapper/cgscan-cases /cases
+echo "unlocked: case folders go in ~/cases"

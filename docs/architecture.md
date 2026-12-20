@@ -65,6 +65,7 @@ cybergrind-scanner/
 ├── tests/                       pytest suite; two tests need a real volume (CGSCAN_TEST_VOLUME)
 ├── rules/                       demo.yar (EICAR) and a TLSH list example
 ├── scripts/                     build the NSRL allowlist, your own allowlist, a compiled YARA set
+├── live/                        builds a bootable USB stick with the scanner and an encrypted case partition
 ├── docs/                        this file, the threat model, the NSRL build runbook
 └── wazuh/                       real-time and nightly scanning on a Linux server with Wazuh
 ```

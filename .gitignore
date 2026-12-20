@@ -14,3 +14,7 @@ data/nsrl.bloom
 data/known_good.bloom
 data/*.bloom
 rules/vendor/
+
+# live image builds
+*.img
+*.img.sha256

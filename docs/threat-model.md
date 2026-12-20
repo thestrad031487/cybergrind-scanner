@@ -89,6 +89,7 @@ The Linux host, the tool's code, its Python dependencies, the YARA rules and the
 
 ## Known gaps
 
+- The live stick's system partition isn't encrypted or signed as a whole. Secure Boot covers the boot loader and kernel only. If the stick is plugged into a running, infected PC, malware could change it. `live/make-stick.sh verify` finds that, but only if you run it from a clean machine.
 - If an unclean volume is mounted read-write with ntfs-3g, the driver resets the journal before this tool runs, so the volume looks clean. Run `volumes` before mounting, and use ntfs3.
 - The signature check doesn't check revocation, doesn't follow nested (dual) signatures, and trusts no publisher except Microsoft.
 - YARA doesn't search the middle of files over 200 MB, except for Windows programs, where the whole program is searched and only appended data is left out. Files over 4 GB are skipped in `--windows` mode.

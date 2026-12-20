@@ -1,0 +1,5 @@
+# Used only after `sudo systemctl start systemd-networkd systemd-resolved`.
+[Match]
+Type=ether
+[Network]
+DHCP=yes

@@ -1,0 +1,38 @@
+# Boot script for the cgscan live stick (kernel command line: boot=cgscan).
+#
+# Finds the stick by its exact partition ID and mounts only that. The usual
+# live-boot package isn't used because, if its medium is slow to appear, it
+# mounts whatever disks it finds to look for it. Nothing here may touch the
+# PC's own disks.
+
+mountroot()
+{
+	uuid=
+	for arg in $(cat /proc/cmdline); do
+		case "$arg" in cgscan.partuuid=*) uuid="${arg#*=}" ;; esac
+	done
+	[ -n "$uuid" ] || panic "cgscan: no cgscan.partuuid= on the kernel command line"
+	dev="/dev/disk/by-partuuid/$uuid"
+
+	for m in loop squashfs overlay vfat nls_cp437 nls_iso8859-1 nls_ascii nls_utf8; do
+		modprobe -q "$m" || true
+	done
+	tries=0
+	while [ ! -b "$dev" ]; do
+		tries=$((tries + 1))
+		[ "$tries" -le 90 ] || panic "cgscan: the live stick ($uuid) didn't show up"
+		sleep 1
+	done
+	# The real device name: sticks written from the same image share this ID, so
+	# the link can move to another stick that's plugged in later.
+	dev=$(readlink -f "$dev")
+
+	base=/run/cgscan
+	mkdir -p $base/medium $base/image $base/ram
+	mount -t vfat -o ro "$dev" $base/medium || panic "cgscan: can't mount the live stick"
+	mount -t squashfs -o ro,loop $base/medium/live/root.squashfs $base/image || panic "cgscan: the system image is damaged"
+	mount -t tmpfs -o mode=755 tmpfs $base/ram || panic "cgscan: no memory for changes"
+	mkdir $base/ram/upper $base/ram/work
+	mount -t overlay -o lowerdir=$base/image,upperdir=$base/ram/upper,workdir=$base/ram/work \
+		overlay "$rootmnt" || panic "cgscan: can't set up the live system"
+}

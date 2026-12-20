@@ -1,0 +1,7 @@
+#!/bin/sh
+# Write everything out and lock the case partition again.
+set -eu
+[ "$(id -u)" = 0 ] || { echo "run this with sudo" >&2; exit 2; }
+if mountpoint -q /cases; then umount /cases; fi
+if [ -e /dev/mapper/cgscan-cases ]; then cryptsetup close cgscan-cases; fi
+echo "locked"

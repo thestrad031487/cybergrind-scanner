@@ -76,7 +76,7 @@ Exit codes: 0 clean, 10 PUP, 20 suspicious, 30 malware, 2 error. A scan where ev
 
 ## Cleaning an offline Windows disk
 
-Boot the machine from a Linux USB, or attach its disk to a Linux box or VM. Use a case folder per machine; it ends up holding the scan records, the encrypted backups and the report.
+Boot the machine from a Linux USB (`live/` builds one with the scanner on it, see `live/README.md`), or attach its disk to a Linux box or VM. Use a case folder per machine; it ends up holding the scan records, the encrypted backups and the report.
 
 1. Find the Windows partition.
 
