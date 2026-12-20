@@ -37,7 +37,7 @@ KNOWN_GOOD = ["/usr/bin", "/usr/sbin", "/usr/lib"]
 AS_CGSCAN = ["/usr/sbin/runuser", "-u", "cgscan", "--"]
 PY = "/opt/cgscan/.venv/bin/python"
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
-EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!H+H*"
+EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 
 
 def now():

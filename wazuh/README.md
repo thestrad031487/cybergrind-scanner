@@ -73,12 +73,14 @@ agent snippet, rules, `cgscan-ar` and `cgscan-sweep.service` with your own paths
 
 Busy folders (CI runner `_work` dirs) are too noisy for realtime FIM, so a
 systemd timer runs `cgscan-sweep` at about 03:17. It finds regular files changed
-in the last 25 hours (skipping `.git`, symlinks and files over 200 MB), newest
+in the last 25 hours (skipping `.git`, symlinks and files over 4 GB), newest
 first, capped at 2000 per run, and passes the list to one scanner process via
 `cgscan --files-from -`. Flagged or failed files get one log line each, so rules
 100610-100615 alert on them like realtime results. Every run also writes one
-summary line, which rules 100620/100621 pick up. If the scanner fails outright,
-the sweep logs one exit-2 line instead of one per file.
+summary line, which rules 100620/100621 pick up. It counts files over 4 GB as
+`too_large`, and files over 200 MB that YARA only searched in part as `partial`.
+If the scanner fails outright, the sweep logs one exit-2 line instead of one per
+file.
 
 Run it by hand with `sudo systemctl start cgscan-sweep.service`, then check
 `journalctl -u cgscan-sweep` and the end of `cgscan.json`.
@@ -97,6 +99,8 @@ Run it by hand with `sudo systemctl start cgscan-sweep.service`, then check
   the wrapper in line with the FIM folders.
 - Files that vanish first, symlinks, FIFOs and devices are skipped quietly;
   files over 200 MB or outside the watched folders are logged as skipped (exit 2).
+  The limit stays here, unlike in the sweep, because each file is copied first
+  and scans run one at a time with a 120 s timeout.
 - MalwareBazaar budget: 1500 lookups per UTC day from realtime scans. Past
   that, hash lookups pause until midnight UTC (other checks still run), results
   carry a `note`, and one exit-2 line fires rule 100615 once. Counter lives in

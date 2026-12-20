@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 LOG = "/var/log/cgscan/cgscan.json"
 WINDOW_HOURS = 25          # a little over a day, so a late timer run doesn't leave gaps
 MAX_FILES = 2000           # cap per run: bounds runtime and MalwareBazaar lookups
-MAX_BYTES = 200 * 1024 * 1024
+MAX_BYTES = 4 * 1024 ** 3  # same cap as --windows, so one huge file can't time out the run;
+                           # the scanner searches files over 200 MB in bounded pieces
 MAX_ERROR_LINES = 25       # if the API is down, don't log one error line per file
 TIMEOUT = 3600
 SCAN = ["/usr/sbin/runuser", "-u", "cgscan", "--",
@@ -40,8 +41,10 @@ def log(rec):
 
 
 def recent_files(dirs, cutoff):
-    """Regular files (no symlinks) under dirs with mtime >= cutoff, newest first."""
-    found = []
+    """Regular files (no symlinks) under dirs with mtime >= cutoff, newest first.
+
+    Returns (paths, number of recent files left out for being over MAX_BYTES)."""
+    found, too_large = [], 0
     for top in dirs:
         for root, dnames, fnames in os.walk(top):
             dnames[:] = [d for d in dnames if d != ".git"]
@@ -55,11 +58,14 @@ def recent_files(dirs, cutoff):
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                if st.st_mtime < cutoff or st.st_size > MAX_BYTES:
+                if st.st_mtime < cutoff:
+                    continue
+                if st.st_size > MAX_BYTES:
+                    too_large += 1
                     continue
                 found.append((st.st_mtime, p))
     found.sort(reverse=True)
-    return [p for _, p in found]
+    return [p for _, p in found], too_large
 
 
 def main():
@@ -71,11 +77,12 @@ def main():
     missing = [d for d in args if not os.path.isdir(d)]
     start = time.time()
 
-    files = recent_files(dirs, start - WINDOW_HOURS * 3600)
+    files, too_large = recent_files(dirs, start - WINDOW_HOURS * 3600)
     summary = {
         "source": "sweep", "kind": "summary",
         "dirs": " ".join(dirs), "missing_dirs": " ".join(missing),
         "found": len(files), "truncated": len(files) > MAX_FILES,
+        "too_large": too_large, "partial": 0,
         "scanned": 0, "skipped": 0, "flagged": 0, "errors": 0, "worst_exit": 0,
     }
     files = files[:MAX_FILES]
@@ -101,6 +108,7 @@ def main():
             s = rep.get("summary", {})
             summary["scanned"] = s.get("files", 0)
             summary["skipped"] = s.get("skipped", 0)
+            summary["partial"] = s.get("partial", 0)
             summary["flagged"] = s.get("pup", 0) + s.get("suspicious", 0) + s.get("malware", 0)
             summary["errors"] = s.get("with_errors", 0)
             summary["worst_exit"] = rep.get("exit_code", 2)
